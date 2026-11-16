@@ -1,8 +1,9 @@
 """查询云端图片统计（待审核/已通过/已拒绝）—— GUI 顶部计数用。
 
-SCF 直调 admin 云函数 getStats（adminOpenid 走白名单鉴权，须在 admin 函数的
-ADMIN_OPENIDS 环境变量里）。独立于 gui.py 运行：GUI（含打包后的 exe）用
-.venv 解释器起子进程跑本脚本，stdout 只输出一行 CLOUD_STATS_JSON {...}
+SCF 直调 admin 云函数 getStats，鉴权走共享令牌通道（event.adminToken 必须
+等于云端 config.webAdminToken，后台「系统配置」tab 设置；未配置=拒绝，fail-safe）。
+developer_openid 仅作为记录用身份串随请求带上。独立于 gui.py 运行：GUI（含打包
+后的 exe）用 .venv 解释器起子进程跑本脚本，stdout 只输出一行 CLOUD_STATS_JSON {...}
 便于 GUI 解析（stderr 可能混有 SDK 噪音）。凭据与 uploader 同源：
 环境变量 TENCENT_SECRET_ID/KEY 优先，其次 tools/uploader/config.json 的 cos 段。
 """
@@ -37,10 +38,14 @@ def main() -> int:
     secret_key = os.environ.get("TENCENT_SECRET_KEY") or cos_cfg.get("secret_key", "")
     env_id = config.get("env_id", "")
     developer_openid = config.get("developer_openid", "")
+    web_admin_token = config.get("web_admin_token", "")
     region = cos_cfg.get("region", "ap-shanghai")
 
     if not (secret_id and secret_key and env_id):
         emit({"ok": False, "error": "缺少 secret_id/secret_key/env_id 配置"})
+        return 1
+    if not web_admin_token:
+        emit({"ok": False, "error": "缺少 web_admin_token 配置（后台系统配置tab的 webAdminToken）"})
         return 1
 
     try:
@@ -52,7 +57,7 @@ def main() -> int:
         req.FunctionName = "admin"
         req.Namespace = env_id
         req.ClientContext = json.dumps(
-            {"action": "getStats", "adminOpenid": developer_openid},
+            {"action": "getStats", "adminToken": web_admin_token, "adminOpenid": developer_openid},
             ensure_ascii=False,
         )
         resp = client.Invoke(req)

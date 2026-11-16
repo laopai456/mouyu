@@ -4,48 +4,32 @@ cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
 const { DEFAULTS, getAllConfig, invalidateCache } = require('./lib/config.js');
 const { STATUS } = require('./lib/constants.js');
+const auth = require('./lib/auth.js');
 
 const db = cloud.database();
-
-// 白名单读环境变量（云开发控制台→云函数→配置→环境变量，逗号分隔；未配置=空名单=拒绝管理操作）
-const DEVELOPER_OPENIDS = (process.env.ADMIN_OPENIDS || '').split(',').map(s => s.trim()).filter(Boolean);
-
-const CREATOR_OPENIDS = (process.env.CREATOR_OPENIDS || process.env.ADMIN_OPENIDS || '').split(',').map(s => s.trim()).filter(Boolean);
-
-function isDeveloper(openid) {
-  return DEVELOPER_OPENIDS.includes(openid);
-}
-
-function isCreator(openid) {
-  return CREATOR_OPENIDS.includes(openid);
-}
-
-function canUpload(openid) {
-  return isCreator(openid) || isDeveloper(openid);
-}
-
-function getUserRole(openid) {
-  if (isDeveloper(openid)) return 'developer';
-  if (isCreator(openid)) return 'creator';
-  return 'user';
-}
 
 exports.main = async (event, context) => {
   const { action, imageId, status, key, value, openid: targetOpenid, role, adminOpenid } = event;
   const { OPENID } = cloud.getWXContext();
 
-  const requestOpenid = adminOpenid || OPENID;
+  // 鉴权：web/SCF 令牌通道 或 小程序 OPENID 角色通道（adminOpenid 仅作记录用身份串）
+  const viaToken = await auth.authByAdminToken(db, event);
+  const roleOfCaller = viaToken
+    ? auth.ROLES.DEVELOPER
+    : await auth.getUserRole(db, OPENID);
+  const requestOpenid = OPENID || event.adminOpenid || (viaToken ? 'web-token' : '(empty)');
+  const isDeveloper = auth.isDeveloperRole(roleOfCaller);
 
   try {
     if (action === 'checkAdmin') {
-      return { isAdmin: isDeveloper(requestOpenid), openid: requestOpenid };
+      return { isAdmin: isDeveloper, openid: requestOpenid, role: roleOfCaller, via: viaToken ? 'token' : 'openid' };
     }
 
     if (action === 'checkUpload') {
-      return { canUpload: canUpload(requestOpenid), openid: requestOpenid, role: getUserRole(requestOpenid) };
+      return { canUpload: auth.canUploadRole(roleOfCaller), openid: requestOpenid, role: roleOfCaller };
     }
 
-    if (!isDeveloper(requestOpenid)) {
+    if (!isDeveloper) {
       return { success: false, msg: '无权限操作', noPermission: true };
     }
 
@@ -177,20 +161,63 @@ exports.main = async (event, context) => {
       return { success: true };
     }
 
-    if (action === 'setRole') {
-      const userRes = await db.collection('users')
-        .where({ openid: targetOpenid })
-        .count();
-
-      if (userRes.total > 0) {
-        await db.collection('users')
-          .where({ openid: targetOpenid })
-          .update({ data: { role } });
-      } else {
-        await db.collection('users').add({
-          data: { openid: targetOpenid, role, createTime: Date.now() }
-        });
+    // —— 用户/角色管理（users 表为角色唯一治理面；env 白名单是兜底不是治理面）——
+    if (action === 'syncEnvRoles') {
+      // env 白名单 → users 种子（upsert 只刷 role，信用分/拒绝数等已有字段保留，防漂移）
+      const envs = auth.envRoles();
+      let synced = 0;
+      for (const openid of envs.developer) {
+        await auth.upsertUser(db, openid, { role: auth.ROLES.DEVELOPER });
+        synced++;
       }
+      for (const openid of envs.creator) {
+        if (envs.developer.includes(openid)) continue; // developer 语义覆盖 creator
+        await auth.upsertUser(db, openid, { role: auth.ROLES.CREATOR });
+        synced++;
+      }
+      console.log('[AUTH][INFO] syncEnvRoles done, synced:', synced);
+      return { success: true, synced, developer: envs.developer.length, creator: envs.creator.length };
+    }
+
+    if (action === 'listUsers') {
+      const res = await db.collection('users')
+        .orderBy('createTime', 'desc')
+        .limit(100)
+        .get();
+      return { success: true, list: res.data };
+    }
+
+    if (action === 'setUser') {
+      if (!targetOpenid) {
+        return { success: false, msg: '缺少 openid' };
+      }
+      const patch = {};
+      if (role !== undefined) {
+        if (!Object.values(auth.ROLES).includes(role)) {
+          return { success: false, msg: `非法角色: ${role}` };
+        }
+        patch.role = role;
+      }
+      if (event.creditScore !== undefined) {
+        patch.creditScore = Number(event.creditScore);
+        if (Number.isNaN(patch.creditScore)) {
+          return { success: false, msg: 'creditScore 需要数字' };
+        }
+      }
+      if (event.remark !== undefined) {
+        patch.remark = String(event.remark);
+      }
+      await auth.upsertUser(db, targetOpenid, patch);
+      console.log('[AUTH][INFO] setUser', targetOpenid, JSON.stringify(patch));
+      return { success: true };
+    }
+
+    if (action === 'setRole') {
+      // 兼容旧调用入口（等价 setUser 只改 role）
+      if (!targetOpenid || !role) {
+        return { success: false, msg: '缺少参数' };
+      }
+      await auth.upsertUser(db, targetOpenid, { role });
       return { success: true };
     }
 

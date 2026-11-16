@@ -87,6 +87,8 @@ class ImageUploader:
     def __init__(self, config):
         self.config = config
         self.env_id = config['env_id']
+        # autoUpload 云函数的上传管道令牌（云端 config.uploaderToken；未配置=管道被拒，fail-safe）
+        self.uploader_token = config.get('uploader_token', '')
         self.developer_openid = config['developer_openid']
         self.md5_cache_file = Path(__file__).parent / 'cache' / 'md5_cache.json'
         self.md5_cache = self.load_md5_cache()
@@ -433,6 +435,7 @@ class ImageUploader:
 
         event_data = {
             'action': 'addImage',
+            'uploaderToken': self.uploader_token,
             'fileID': file_id,
             'md5': md5,
             'date': today,
@@ -483,7 +486,7 @@ class ImageUploader:
     def check_md5_on_server(self, md5):
         """上传前服务端查重。返回 {'duplicate', 'blacklisted'}；查询本身失败则放行，由 addImage 阶段兜底。"""
         try:
-            event_data = {'action': 'checkMd5', 'md5': md5}
+            event_data = {'action': 'checkMd5', 'md5': md5, 'uploaderToken': self.uploader_token}
 
             req = models.InvokeRequest()
             req.FunctionName = 'autoUpload'

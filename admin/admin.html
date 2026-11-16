@@ -462,6 +462,7 @@
         <button class="tab" onclick="switchTab('forward')">转发群组</button>
         <button class="tab" onclick="switchTab('monthDelete')">按月份删除</button>
         <button class="tab" onclick="switchTab('config')">系统配置</button>
+        <button class="tab" onclick="switchTab('users')">用户角色</button>
       </div>
     </div>
     
@@ -579,6 +580,30 @@
           <div id="configListContainer"><div class="loading">加载中...</div></div>
         </div>
       </div>
+
+      <div id="usersTab" class="hidden">
+        <div class="image-list">
+          <h3>用户角色</h3>
+          <p style="color:#999;font-size:13px;margin-bottom:15px;">
+            users 表是角色唯一治理面（developer &gt; creator &gt; user），环境变量白名单只是兜底。
+            「从环境同步」把 ADMIN_OPENIDS/CREATOR_OPENIDS 刷进 users（upsert 只刷角色，信用分/拒绝数保留）。
+          </p>
+          <div style="margin-bottom:15px;">
+            <button class="btn btn-primary" onclick="syncEnvRoles()">从环境变量同步角色</button>
+          </div>
+          <div style="display:flex;gap:10px;margin-bottom:20px;align-items:center;">
+            <input type="text" id="newUserOpenid" placeholder="粘贴 openid 新建用户档"
+                   style="flex:2;padding:8px 10px;border:1px solid #ddd;border-radius:6px;font-size:13px;">
+            <select id="newUserRole" style="flex:1;padding:8px;border:1px solid #ddd;border-radius:6px;font-size:13px;">
+              <option value="creator">creator（投稿）</option>
+              <option value="developer">developer（管理）</option>
+              <option value="user">user（普通）</option>
+            </select>
+            <button class="btn btn-primary btn-sm" onclick="addUser()">建档</button>
+          </div>
+          <div id="userListContainer"><div class="loading">加载中...</div></div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -630,11 +655,21 @@
     async function init() {
       try {
         // 1. 初始化 app
-        app = cloudbase.init({ 
+        app = cloudbase.init({
           env: ENV_ID,
           region: 'ap-shanghai'
         });
-        
+
+        // 1.5 注入共享令牌：P1 起云函数 web 通道走 adminToken 鉴权（openid 传参只作记录用身份串）
+        const rawCallFunction = app.callFunction.bind(app);
+        app.callFunction = (opts) => {
+          opts.data = Object.assign(
+            { adminToken: window.localStorage.getItem('admin_token') || '' },
+            opts.data
+          );
+          return rawCallFunction(opts);
+        };
+
         // 2. 获取 auth 模块并进行匿名登录
         const auth = app.auth();
         const loginState = await auth.getLoginState();
@@ -655,6 +690,7 @@
         const savedOpenid = window.localStorage.getItem('admin_openid');
         if (savedOpenid && DEVELOPER_OPENIDS.includes(savedOpenid)) {
           currentUser = { openid: savedOpenid };
+          ensureAdminToken();
           showMain();
         } else {
           showLogin();
@@ -707,15 +743,28 @@
         alert('请输入openid');
         return;
       }
-      
+
       if (!DEVELOPER_OPENIDS.includes(openid)) {
         alert('无权限访问管理后台');
         return;
       }
-      
+
       currentUser = { openid };
       window.localStorage.setItem('admin_openid', openid);
+      ensureAdminToken();
       showMain();
+    }
+
+    // 共享令牌：首次登录时引导输入一次，存 localStorage（须与云端系统配置 webAdminToken 一致）
+    function ensureAdminToken() {
+      let token = window.localStorage.getItem('admin_token');
+      if (!token) {
+        token = window.prompt('首次使用请输入 Web 后台令牌（后台「系统配置」tab 里的 webAdminToken）:') || '';
+        if (token) {
+          window.localStorage.setItem('admin_token', token.trim());
+        }
+      }
+      return window.localStorage.getItem('admin_token') || '';
     }
     
     function showMain() {
@@ -1644,6 +1693,7 @@
       document.getElementById('qrcodeTab').classList.add('hidden');
       document.getElementById('monthDeleteTab').classList.add('hidden');
       document.getElementById('configTab').classList.add('hidden');
+      document.getElementById('usersTab').classList.add('hidden');
 
       if (tab === 'pending') {
         document.getElementById('pendingTab').classList.remove('hidden');
@@ -1663,6 +1713,9 @@
       } else if (tab === 'config') {
         document.getElementById('configTab').classList.remove('hidden');
         loadConfig();
+      } else if (tab === 'users') {
+        document.getElementById('usersTab').classList.remove('hidden');
+        loadUsers();
       }
     }
     
@@ -1685,6 +1738,8 @@
           loadMonthList();
         } else if (currentTab === 'config') {
           loadConfig();
+        } else if (currentTab === 'users') {
+          loadUsers();
         }
         console.log('INFO 重新载入完成:', currentTab);
       } finally {
@@ -2089,6 +2144,108 @@
         }
       } catch (err) {
         alert('还原失败: ' + (err.message || err));
+      }
+    }
+
+    // —— 用户角色（admin 云函数 listUsers/setUser/syncEnvRoles；users 表为角色治理面）——
+    const ROLE_LABELS = { developer: 'developer（管理）', creator: 'creator（投稿）', user: 'user（普通）' };
+
+    async function loadUsers() {
+      const container = document.getElementById('userListContainer');
+      try {
+        const res = await app.callFunction({
+          name: 'admin',
+          data: { action: 'listUsers', adminOpenid: currentUser.openid }
+        });
+        if (!res.result || !res.result.success) {
+          container.innerHTML = '<div class="empty">加载失败</div>';
+          return;
+        }
+        if (res.result.list.length === 0) {
+          container.innerHTML = '<div class="empty">users 表暂无用户，点上方「从环境变量同步角色」建档</div>';
+          return;
+        }
+        const rows = res.result.list.map(u => {
+          const roleOpts = Object.keys(ROLE_LABELS).map(r =>
+            `<option value="${r}" ${u.role === r ? 'selected' : ''}>${ROLE_LABELS[r]}</option>`
+          ).join('');
+          return `
+            <div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #f0f0f0;">
+              <div style="width:230px;flex-shrink:0;font-size:12px;word-break:break-all;" title="${u.openid}">${u.openid}</div>
+              <select id="userRole-${u._id}" style="width:140px;padding:6px;border:1px solid #ddd;border-radius:6px;font-size:13px;">${roleOpts}</select>
+              <div style="flex-shrink:0;font-size:12px;color:#666;">信用<br><input type="number" id="userCredit-${u._id}" value="${u.creditScore !== undefined ? u.creditScore : 100}" style="width:55px;padding:6px;border:1px solid #ddd;border-radius:6px;font-size:13px;"></div>
+              <div style="flex-shrink:0;font-size:12px;color:#666;">拒绝<br>${u.rejectCount || 0} 次</div>
+              <input type="text" id="userRemark-${u._id}" value="${(u.remark || '').replace(/"/g, '&quot;')}" placeholder="备注"
+                     style="flex:1;padding:6px 10px;border:1px solid #ddd;border-radius:6px;font-size:13px;">
+              <button class="btn btn-primary btn-sm" onclick="saveUser('${u._id}', '${u.openid}')">保存</button>
+            </div>`;
+        }).join('');
+        container.innerHTML = rows;
+      } catch (err) {
+        console.error('加载用户失败', err);
+        container.innerHTML = '<div class="empty">加载失败: ' + (err.message || err) + '</div>';
+      }
+    }
+
+    async function saveUser(docId, openid) {
+      const role = document.getElementById('userRole-' + docId).value;
+      const creditScore = document.getElementById('userCredit-' + docId).value;
+      const remark = document.getElementById('userRemark-' + docId).value;
+      try {
+        const res = await app.callFunction({
+          name: 'admin',
+          data: { action: 'setUser', openid, role, creditScore, remark, adminOpenid: currentUser.openid }
+        });
+        if (res.result && res.result.success) {
+          console.log('[AUTH] 已保存用户', openid);
+          loadUsers();
+        } else {
+          alert('保存失败: ' + (res.result && res.result.msg || '未知错误'));
+        }
+      } catch (err) {
+        alert('保存失败: ' + (err.message || err));
+      }
+    }
+
+    async function addUser() {
+      const openid = document.getElementById('newUserOpenid').value.trim();
+      const role = document.getElementById('newUserRole').value;
+      if (!openid) {
+        alert('请粘贴 openid');
+        return;
+      }
+      try {
+        const res = await app.callFunction({
+          name: 'admin',
+          data: { action: 'setUser', openid, role, adminOpenid: currentUser.openid }
+        });
+        if (res.result && res.result.success) {
+          document.getElementById('newUserOpenid').value = '';
+          console.log('[AUTH] 已建档', openid, role);
+          loadUsers();
+        } else {
+          alert('建档失败: ' + (res.result && res.result.msg || '未知错误'));
+        }
+      } catch (err) {
+        alert('建档失败: ' + (err.message || err));
+      }
+    }
+
+    async function syncEnvRoles() {
+      if (!confirm('把环境变量白名单（ADMIN_OPENIDS/CREATOR_OPENIDS）同步进 users 表？已有信用分/备注保留。')) return;
+      try {
+        const res = await app.callFunction({
+          name: 'admin',
+          data: { action: 'syncEnvRoles', adminOpenid: currentUser.openid }
+        });
+        if (res.result && res.result.success) {
+          alert(`同步完成：共 ${res.result.synced} 人（developer ${res.result.developer}，creator ${res.result.creator}）`);
+          loadUsers();
+        } else {
+          alert('同步失败: ' + (res.result && res.result.msg || '未知错误'));
+        }
+      } catch (err) {
+        alert('同步失败: ' + (err.message || err));
       }
     }
 

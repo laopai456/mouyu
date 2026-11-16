@@ -4,6 +4,7 @@ cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
 const { getConfig } = require('./lib/config.js');
 const { STATUS } = require('./lib/constants.js');
+const auth = require('./lib/auth.js');
 
 const db = cloud.database();
 const _ = db.command;
@@ -11,11 +12,6 @@ const _ = db.command;
 const BATCH_SIZE = 100;
 // 云函数上限 60s，提前收尾返回，剩余部分留给下次触发/手动再跑
 const SOFT_DEADLINE_MS = 50 * 1000;
-
-// 白名单读环境变量 ADMIN_OPENIDS（逗号分隔；缺省空名单=拒绝，fail-safe）。
-// 只约束「真删」：定时触发与 dryRun（只统计不删）不走白名单，部署后即可直接测试；
-// DevTools 控制台手动真删时 OPENID 为空，需在测试事件里带 adminOpenid，且云端已配 ADMIN_OPENIDS。
-const ADMIN_OPENIDS = (process.env.ADMIN_OPENIDS || '').split(',').map(s => s.trim()).filter(Boolean);
 
 // 以北京时间（UTC+8）算 keepMonths 个月前的月份，返回 'YYYY-MM'
 function cutoffYearMonth(keepMonths, now = Date.now()) {
@@ -29,12 +25,13 @@ exports.main = async (event = {}) => {
 
   const keepMonths = await getConfig(db, 'keepMonths');
   const isTimer = event.Type === 'Timer' || event.TriggerName === 'monthlyCleanupTrigger';
-  // dryRun 只读统计不删数据，免白名单，方便部署后直接验证
+  // dryRun 只读统计不删数据，免鉴权，方便部署后直接验证
   if (!isTimer && !event.dryRun) {
+    // 鉴权：web/SCF 令牌通道 或 小程序 OPENID developer 角色（adminOpenid 仅作记录用身份串）
     const { OPENID } = cloud.getWXContext();
-    const requestOpenid = event.adminOpenid || OPENID;
-    if (!ADMIN_OPENIDS.includes(requestOpenid)) {
-      console.log('[MONTHLY_CLEAN][WARN] unauthorized invoke, openid:', requestOpenid || '(empty)');
+    const authRes = await auth.authorize(db, event, OPENID, [auth.ROLES.DEVELOPER]);
+    if (!authRes.ok) {
+      console.log('[MONTHLY_CLEAN][WARN] unauthorized invoke, via:', authRes.via, 'openid:', authRes.openid);
       return { success: false, message: '无权限操作' };
     }
   }

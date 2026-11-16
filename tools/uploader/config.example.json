@@ -1,6 +1,8 @@
 {
   "env_id": "your-env-id",
   "developer_openid": "your-openid",
+  "uploader_token": "autoUpload管道令牌（与云端 config.uploaderToken 一致；后台系统配置tab设置）",
+  "web_admin_token": "web后台/统计脚本令牌（与云端 config.webAdminToken 一致；后台系统配置tab设置）",
   "watch_folders": [
     {
       "path": "C:\\path\\to\\your\\images",

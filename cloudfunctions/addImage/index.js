@@ -4,25 +4,9 @@ cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
 const { getConfig } = require('./lib/config.js');
 const { STATUS } = require('./lib/constants.js');
+const auth = require('./lib/auth.js');
 
 const db = cloud.database();
-
-// 白名单读环境变量（云开发控制台→云函数→配置→环境变量，逗号分隔；未配置=空名单=拒绝管理操作）
-const DEVELOPER_OPENIDS = (process.env.ADMIN_OPENIDS || '').split(',').map(s => s.trim()).filter(Boolean);
-
-const CREATOR_OPENIDS = (process.env.CREATOR_OPENIDS || process.env.ADMIN_OPENIDS || '').split(',').map(s => s.trim()).filter(Boolean);
-
-function isDeveloper(openid) {
-  return DEVELOPER_OPENIDS.includes(openid);
-}
-
-function isCreator(openid) {
-  return CREATOR_OPENIDS.includes(openid);
-}
-
-function canUpload(openid) {
-  return isCreator(openid) || isDeveloper(openid);
-}
 
 exports.main = async (event, context) => {
   try {
@@ -33,9 +17,12 @@ exports.main = async (event, context) => {
     const month = now.getMonth() + 1;
     const yearMonth = `${year}-${String(month).padStart(2, '0')}`;
     const today = now.toISOString().split('T')[0];
-    const dailyUploadLimit = await getConfig(db, 'dailyUploadLimit');
+    const [dailyUploadLimit, role] = await Promise.all([
+      getConfig(db, 'dailyUploadLimit'),
+      auth.getUserRole(db, OPENID),
+    ]);
 
-    if (!canUpload(OPENID)) {
+    if (!auth.canUploadRole(role)) {
       return { success: false, msg: '无上传权限' };
     }
 
@@ -54,7 +41,7 @@ exports.main = async (event, context) => {
       }
     }
 
-    if (!isDeveloper(OPENID)) {
+    if (!auth.isDeveloperRole(role)) {
       const countRes = await db.collection('images')
         .where({ uploaderOpenid: OPENID, date: today })
         .count();

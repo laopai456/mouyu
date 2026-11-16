@@ -2,8 +2,18 @@ const cloud = require('wx-server-sdk');
 
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
+const { STATUS } = require('./lib/constants.js');
+const auth = require('./lib/auth.js');
+
 exports.main = async (event, context) => {
   const { action } = event;
+
+  // 鉴权：仅上传管道令牌通道（tools/uploader 经 SCF Invoke 调用，无微信身份）。
+  // 令牌未配置（空串）= 通道关闭，fail-safe。小程序用户不应直接调用本函数。
+  if (!(await auth.authByUploaderToken(cloud.database(), event))) {
+    console.log('[AUTO_UPLOAD][WARN] unauthorized invoke, action:', action || '(none)');
+    return { success: false, message: '无权限操作' };
+  }
 
   if (action === 'getTempFileURL') {
     const { fileIDs } = event;
@@ -27,7 +37,7 @@ exports.main = async (event, context) => {
     try {
       // status: 0待审 1过审 2拒绝 3转发群组——与 addImage 查重口径一致
       const [existRes, blacklistRes] = await Promise.all([
-        db.collection('images').where({ md5, status: db.command.in([0, 1, 2, 3]) }).count(),
+        db.collection('images').where({ md5, status: db.command.in([STATUS.PENDING, STATUS.APPROVED, STATUS.REJECTED, STATUS.FORWARD]) }).count(),
         db.collection('md5_blacklist').where({ md5 }).count()
       ]);
       return {
@@ -53,7 +63,7 @@ exports.main = async (event, context) => {
       if (md5) {
         // status: 0待审 1过审 2拒绝 3转发群组——3 也算重复，防止勾转后同图再入库
         const [existRes, blacklistRes] = await Promise.all([
-          db.collection('images').where({ md5, status: db.command.in([0, 1, 2, 3]) }).count(),
+          db.collection('images').where({ md5, status: db.command.in([STATUS.PENDING, STATUS.APPROVED, STATUS.REJECTED, STATUS.FORWARD]) }).count(),
           db.collection('md5_blacklist').where({ md5 }).count()
         ]);
 
@@ -71,7 +81,7 @@ exports.main = async (event, context) => {
           url: fileID,
           md5: md5 || '',
           uploaderOpenid: 'auto-uploader',
-          status: 0,
+          status: STATUS.PENDING,
           dislikeCount: 0,
           likeCount: 0,
           laughCount: 0,

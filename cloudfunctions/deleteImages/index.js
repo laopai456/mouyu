@@ -2,17 +2,21 @@ const cloud = require('wx-server-sdk');
 
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
-const db = cloud.database();
+const { STATUS } = require('./lib/constants.js');
+const auth = require('./lib/auth.js');
 
-// 白名单读环境变量（云开发控制台→云函数→配置→环境变量，逗号分隔；未配置=空名单=拒绝管理操作）
-const DEVELOPER_OPENIDS = (process.env.ADMIN_OPENIDS || '').split(',').map(s => s.trim()).filter(Boolean);
+const db = cloud.database();
 
 exports.main = async (event, context) => {
   const { action, imageIds, id, md5, adminOpenid } = event;
   const { OPENID } = cloud.getWXContext();
-  const requestOpenid = adminOpenid || OPENID;
 
-  if (!DEVELOPER_OPENIDS.includes(requestOpenid)) {
+  // 鉴权：web/SCF 令牌通道 或 小程序 OPENID developer 角色（adminOpenid 仅作记录用身份串）
+  const authRes = await auth.authorize(db, event, OPENID, [auth.ROLES.DEVELOPER]);
+  const requestOpenid = authRes.openid;
+
+  if (!authRes.ok) {
+    console.log('[DELETE][WARN] unauthorized, via:', authRes.via, 'openid:', requestOpenid);
     return { success: false, message: '无权限操作' };
   }
 
@@ -199,8 +203,8 @@ exports.main = async (event, context) => {
 
     const BATCH_SIZE = 10;
 
-    const res = await db.collection('images')
-      .where({ status: 2 })
+      const res = await db.collection('images')
+      .where({ status: STATUS.REJECTED })
       .limit(BATCH_SIZE)
       .get();
 

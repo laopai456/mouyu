@@ -2,6 +2,21 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-11-16（2）P1 角色层落地——users 治理面 + 鉴权收口 + 修 openid 伪造漏洞（概念成型第二阶段）
+
+- **做了什么**：
+  - 新建 `common/auth.js`（角色与鉴权唯一模块）：角色 developer>creator>user；解析链 = users.role 优先 → env 白名单兜底（ADMIN_OPENIDS 语义即 developer，兼容期保留，缺省空=拒绝）→ user；`authorize()` 统一入口（令牌通道视为 developer，或 wx OPENID 角色通道）；`upsertUser()` 建档默认 creditScore=100/rejectCount=0。
+  - **身份收口（修真漏洞）**：`event.adminOpenid || OPENID` 伪造口子全清——wx 调用只信服务端 OPENID；web/SCF 工具走共享令牌（config.webAdminToken → admin/deleteImages/uploadFile；config.uploaderToken → autoUpload；空=通道关，fail-safe）；adminOpenid 降级为纯记录用身份串。
+  - **5 函数去重**：addImage/admin/deleteImages/monthlyCleanup/weeklyGroupCleanup 的本地白名单拷贝全删，换 auth 模块；清理函数 timer/dryRun 豁免语义不变。
+  - **无鉴权函数加固**：autoUpload 仅 uploaderToken 通道；uploadFile 走 authorize；laughImage 必须有服务端 OPENID。
+  - admin 新 action：`syncEnvRoles`（env→users 种子，upsert 只刷 role 防漂移）、`listUsers`、`setUser`（role/creditScore/remark）；`setRole` 保留为兼容别名。
+  - admin.html：callFunction 统一注入 adminToken（monkey-patch，一处改全生效）；登录时 prompt 引导输令牌一次存 localStorage；新增「用户角色」tab（列表/改角色/信用分/备注/建档/从环境同步）。
+  - tools 同步：uploader.py 两个 SCF 调用加 `uploaderToken`（config 新键 uploader_token）；cloud_stats.py 改走 `adminToken`（config 新键 web_admin_token，缺失直接报错引导）。
+- **改动文件**：common/auth.js（新）、12 函数 lib/（重同步，含 auth.js）、admin/addImage/deleteImages/monthlyCleanup/weeklyGroupCleanup/autoUpload/uploadFile/laughImage index.js、admin/admin.html、tools/uploader/uploader.py + config.example.json、tools/cloud_stats.py。
+- **验证**（本地，云端部署待做）：12 函数 `node --check` 过；admin.html 内联脚本解析过；uploader/cloud_stats py_compile 过；auth.js mock 九场景过（users 优先/env 兜底/未命中 user/集合缺失 fail-open 落 env/令牌匹配/不匹配/未配置拒绝/authorize 三路）。
+- **部署顺序（重要，防锁死）**：①先在云开发控制台→数据库建 config 文档 `{_id:"webAdminToken", value:"自定义串"}`（bootstrap 通道，web 后台要靠它登录）和 `{_id:"uploaderToken", value:"另一自定义串"}`；②tools/uploader/config.json 补 `uploader_token`/`web_admin_token` 两键（同值）；③再部署全部 12 个引用 lib 的云函数；④web 后台登录时 prompt 输 webAdminToken。**令牌未设就部署 autoUpload/cloud_stats = 上传管道与 GUI 计数被拒（fail-safe），属预期**。
+- **下一步**：部署后验证权限矩阵（developer/creator/user × 函数）；伪造 adminOpenid 旧调用应被拒；继续 P2 审核工作流层。
+
 ## 2026-11-16 P0 配置中心落地——运行参数唯一命名源（概念成型重构第一阶段）
 
 - **背景**：四层概念成型重构（角色/配置/审核流/组织）plan 已批。P0 先铺公共层骨架 + 配置单源。组织层只出设计文档、鉴权做全套加固为 plan 默认范围。
