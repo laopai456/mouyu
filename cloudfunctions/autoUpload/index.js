@@ -8,10 +8,11 @@ const auth = require('./lib/auth.js');
 exports.main = async (event, context) => {
   const { action } = event;
 
-  // 鉴权：仅上传管道令牌通道（tools/uploader 经 SCF Invoke 调用，无微信身份）。
-  // 令牌未配置（空串）= 通道关闭，fail-safe。小程序用户不应直接调用本函数。
-  if (!(await auth.authByUploaderToken(cloud.database(), event))) {
-    console.log('[AUTO_UPLOAD][WARN] unauthorized invoke, action:', action || '(none)');
+  // 鉴权：uploaderToken 已配置=只认令牌；未配置=迁移模式退旧 developer 白名单
+  // （uploader 带 developer_openid 作 adminOpenid）。小程序用户本无通道，不受影响。
+  const upAuth = await auth.authUploader(cloud.database(), event);
+  if (!upAuth.ok) {
+    console.log('[AUTO_UPLOAD][WARN] unauthorized invoke, action:', action || '(none)', 'via:', upAuth.via);
     return { success: false, message: '无权限操作' };
   }
 

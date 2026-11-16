@@ -436,6 +436,8 @@ class ImageUploader:
         event_data = {
             'action': 'addImage',
             'uploaderToken': self.uploader_token,
+            # adminOpenid：迁移期令牌未配置时走旧 developer 白名单通道（令牌设好后自动弃用）
+            'adminOpenid': self.developer_openid,
             'fileID': file_id,
             'md5': md5,
             'date': today,
@@ -486,7 +488,12 @@ class ImageUploader:
     def check_md5_on_server(self, md5):
         """上传前服务端查重。返回 {'duplicate', 'blacklisted'}；查询本身失败则放行，由 addImage 阶段兜底。"""
         try:
-            event_data = {'action': 'checkMd5', 'md5': md5, 'uploaderToken': self.uploader_token}
+            event_data = {
+                'action': 'checkMd5',
+                'uploaderToken': self.uploader_token,
+                'adminOpenid': self.developer_openid,
+                'md5': md5,
+            }
 
             req = models.InvokeRequest()
             req.FunctionName = 'autoUpload'

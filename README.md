@@ -186,13 +186,12 @@ python uploader.py
 
 ## 部署步骤
 
-1. **建数据库集合**：config（权限**仅创建者可读写**，存令牌勿设所有人可读）、reviews（审核流水，默认权限即可）
-2. **先设令牌（bootstrap，顺序敏感）**：控制台→数据库→config 集合建两份文档 `{_id:"webAdminToken", value:"自定义串"}`、`{_id:"uploaderToken", value:"另一自定义串"}`；`tools/uploader/config.json` 补 `"uploader_token"` / `"web_admin_token"` 键（同值）。顺序反了 = web 后台/上传管道/GUI 计数被拒（fail-safe，属预期）
-3. **部署云函数**：admin, getTempUrls, uploadFile, deleteImages, autoCleanup, autoUpload, getRandomImage, addImage, dislikeImage, likeImage, laughImage, monthlyCleanup, weeklyGroupCleanup（改过 `cloudfunctions/common/` 时先跑 `node tools/sync_common.js` 再逐个重传）
-4. **配置云函数权限**：未登录用户可调用
-5. **配置定时触发器**：autoCleanup 每天凌晨2点、monthlyCleanup 每月3号凌晨3点、weeklyGroupCleanup 每周一凌晨3点（触发器已写在各自 package.json 的 `triggers`，DevTools 中右键对应云函数 →「上传触发器」即可创建）
-6. **同步角色种子**：部署后进后台「用户角色」tab 点「从环境变量同步角色」（把 ADMIN_OPENIDS 刷进 users 表）
-7. **启动本地服务器**访问 Web 管理工具（首次登录会 prompt 输 webAdminToken）
+1. **部署云函数**：admin, getTempUrls, uploadFile, deleteImages, autoCleanup, autoUpload, getRandomImage, addImage, dislikeImage, likeImage, laughImage, monthlyCleanup, weeklyGroupCleanup（改过 `cloudfunctions/common/` 时先跑 `node tools/sync_common.js` 再逐个重传）
+2. **配置云函数权限**：未登录用户可调用
+3. **配置定时触发器**：autoCleanup 每天凌晨2点、monthlyCleanup 每月3号凌晨3点、weeklyGroupCleanup 每周一凌晨3点（触发器已写在各自 package.json 的 `triggers`，DevTools 中右键对应云函数 →「上传触发器」即可创建）
+4. **（按需）建集合**：要设运行参数/令牌时建 `config` 集合（权限**仅创建者可读写**）；要用审核记录时建 `reviews` 集合（默认权限即可）
+5. **（按需）设令牌**：后台「系统配置」tab 设 webAdminToken/uploaderToken——设了升级为严格模式，不设走兼容通道照常工作
+6. **启动本地服务器**访问 Web 管理工具
 
 ---
 
@@ -360,7 +359,7 @@ const filtered = result.data.filter(img => img.reviewTime >= time);
 | 云函数环境变量 `ENV_ID` | cosUploadHandler 拼 fileID 用的环境 ID（缺失时安全跳过不写库） | 同上 |
 | 环境变量 `MOYU_ADMIN_URL` | tools/gui.py 的托管后台回退地址（打包 exe 不受影响） | 本地运行 gui.py 时设置 |
 
-鉴权模型（2026-11 概念成型重构后）：小程序调用只信服务端 OPENID（角色按 users 表/env 白名单解析）；web 后台与 Python 工具（SCF 直调）走共享令牌——`config.webAdminToken`（admin/deleteImages/uploadFile/cloud_stats）与 `config.uploaderToken`（autoUpload），**令牌未配置 = 对应通道关闭（fail-safe）**。`event.adminOpenid` 只是记录用身份串，不参与鉴权。运行参数（7 天窗/容量阈值/每日限额等）统一走「配置中心」：`cloudfunctions/common/config.js` DEFAULTS + `config` 集合 override，后台「系统配置」tab 可改。
+鉴权模型（2026-11 概念成型重构后）：小程序调用只信服务端 OPENID（角色按 users 表/env 白名单解析）；web 后台与 Python 工具（SCF 直调）优先走共享令牌——`config.webAdminToken`（admin/deleteImages/uploadFile/cloud_stats）与 `config.uploaderToken`（autoUpload）。**令牌是升级开关不是门槛**：未配置时这些调用退回旧 openid 白名单通道（与重构前行为一致），配置后只认令牌、旧通道自动关闭。运行参数（7 天窗/容量阈值/每日限额等）统一走「配置中心」：`cloudfunctions/common/config.js` DEFAULTS + `config` 集合 override，后台「系统配置」tab 可改。
 
 ---
 

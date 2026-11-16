@@ -44,9 +44,6 @@ def main() -> int:
     if not (secret_id and secret_key and env_id):
         emit({"ok": False, "error": "缺少 secret_id/secret_key/env_id 配置"})
         return 1
-    if not web_admin_token:
-        emit({"ok": False, "error": "缺少 web_admin_token 配置（后台系统配置tab的 webAdminToken）"})
-        return 1
 
     try:
         from tencentcloud.common import credential
@@ -56,6 +53,7 @@ def main() -> int:
         req = models.InvokeRequest()
         req.FunctionName = "admin"
         req.Namespace = env_id
+        # 令牌与 openid 双带：云端令牌未配置时走旧 openid 白名单（迁移期 fail-soft）
         req.ClientContext = json.dumps(
             {"action": "getStats", "adminToken": web_admin_token, "adminOpenid": developer_openid},
             ensure_ascii=False,

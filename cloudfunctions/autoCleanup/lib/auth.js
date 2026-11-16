@@ -66,10 +66,16 @@ async function authByUploaderToken(db, event) {
   return !!(expect && event.uploaderToken && event.uploaderToken === expect);
 }
 
-// 统一鉴权入口：令牌通道（视为 developer）或小程序 OPENID 角色通道，过 rolesAllowed 之一即通过。
-// openid 必须传服务端 OPENID（可为空=无微信身份）；返回 openid 为「记录用」身份串。
+// 统一鉴权入口（迁移期 fail-soft，部署顺序不敏感）：
+// 1) 令牌通道：webAdminToken 已配置且 event.adminToken 匹配 → 视为 developer
+// 2) 小程序 OPENID 角色通道：始终可用（小程序调用不受令牌影响）
+// 3) 迁移兜底：webAdminToken 未配置时，允许旧 openid 白名单（P1 前行为基线，
+//    web 后台/SCF 工具无微信身份就靠它）；**令牌一旦配置，此通道自动关闭**（升级为严格模式）
 async function authorize(db, event, openid, rolesAllowed) {
-  if (await authByAdminToken(db, event)) {
+  const expect = await getConfig(db, 'webAdminToken');
+
+  // 1) 令牌通道
+  if (expect && event.adminToken && event.adminToken === expect) {
     return {
       ok: rolesAllowed.includes(ROLES.DEVELOPER),
       role: ROLES.DEVELOPER,
@@ -77,13 +83,50 @@ async function authorize(db, event, openid, rolesAllowed) {
       openid: openid || event.adminOpenid || 'web-token',
     };
   }
+
+  // 2) 小程序 OPENID 角色通道
   const role = await getUserRole(db, openid);
+  if (rolesAllowed.includes(role)) {
+    return {
+      ok: true,
+      role,
+      via: 'openid',
+      openid: openid || event.adminOpenid || '(empty)',
+    };
+  }
+
+  // 3) 迁移兜底（仅令牌未配置时）：旧 developer 白名单
+  if (!expect) {
+    const legacyOpenid = openid || event.adminOpenid || '';
+    const envs = envRoles();
+    if (legacyOpenid && envs.developer.includes(legacyOpenid)) {
+      return {
+        ok: rolesAllowed.includes(ROLES.DEVELOPER),
+        role: ROLES.DEVELOPER,
+        via: 'legacy-openid',
+        openid: legacyOpenid,
+      };
+    }
+  }
+
   return {
-    ok: rolesAllowed.includes(role),
-    role,
-    via: 'openid',
+    ok: false,
+    role: role || ROLES.USER,
+    via: expect ? 'token-required' : 'denied',
     openid: openid || event.adminOpenid || '(empty)',
   };
+}
+
+// 上传管道鉴权（autoUpload）：uploaderToken 已配置=只认令牌；
+// 未配置=迁移模式，退回旧 developer 白名单（uploader 带 developer_openid 作 adminOpenid）
+async function authUploader(db, event) {
+  const expect = await getConfig(db, 'uploaderToken');
+  if (expect) {
+    return { ok: !!(event.uploaderToken && event.uploaderToken === expect), via: 'token' };
+  }
+  const legacyOpenid = event.adminOpenid || '';
+  const envs = envRoles();
+  return { ok: !!(legacyOpenid && envs.developer.includes(legacyOpenid)), via: 'legacy-openid' };
 }
 
 // users 文档 upsert：存在则 merge patch，不存在则建全量默认档（信用分/拒绝数默认值在此）
@@ -114,5 +157,6 @@ module.exports = {
   authByAdminToken,
   authByUploaderToken,
   authorize,
+  authUploader,
   upsertUser,
 };

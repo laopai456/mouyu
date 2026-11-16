@@ -771,12 +771,13 @@
       showMain();
     }
 
-    // 共享令牌：首次登录时引导输入一次，存 localStorage（须与云端系统配置 webAdminToken 一致）
+    // 共享令牌：可选项。云端系统配置里设了 webAdminToken 后再填这里（严格模式）；
+    // 未设置时可留空跳过（迁移模式走兼容通道），下次登录还会再问一次
     function ensureAdminToken() {
       let token = window.localStorage.getItem('admin_token');
       if (!token) {
-        token = window.prompt('首次使用请输入 Web 后台令牌（后台「系统配置」tab 里的 webAdminToken）:') || '';
-        if (token) {
+        token = window.prompt('Web 后台令牌（「系统配置」tab 的 webAdminToken）——尚未设置可留空跳过:') || '';
+        if (token && token.trim()) {
           window.localStorage.setItem('admin_token', token.trim());
         }
       }

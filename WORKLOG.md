@@ -2,6 +2,19 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-11-16（5）修正：令牌从「门槛」降级为「升级开关」——迁移期 fail-soft，部署不再有顺序陷阱
+
+- **起因**（用户实测 GUI 报 `WARN 待审核数查询失败: 缺少 web_admin_token 配置`）：P1 把 fail-safe 收成了 fail-fast——cloud_stats 强制要求 config.json 新键、autoUpload/uploadFile 令牌未配置即拒绝，把「重构」变成了「不完成多步 bootstrap 一切停摆」。用户点破：**搞复杂了**。
+- **修正设计**：令牌 = 升级开关，不是门槛。
+  - `auth.authorize()`：webAdminToken **已配置**=严格模式（只认令牌，旧 openid 白名单通道自动关闭）；**未配置**=迁移模式（web/SCF 退回旧 developer 白名单通道，与 P1 前行为一致）；小程序 OPENID 角色通道两种模式下都照常。
+  - `authUploader()`（autoUpload）同构：uploaderToken 未配置时退 `adminOpenid` 旧白名单。
+  - uploader.py 两个 SCF payload 补 `adminOpenid: developer_openid`（迁移通道身份）；cloud_stats.py 删掉 fail-fast 前置检查，adminToken 空也照发（云端自选通道）。
+  - admin.html 登录提示改「尚未设置可留空跳过」。
+- **效果**：**部署云函数零前置**——GUI 计数/上传管道/web 后台在令牌未设时照旧工作（本次 WARN 场景无需改任何本地配置即恢复）；令牌随时在后台「系统配置」tab 设置，设完自动切严格模式。原「部署清单」从 7 步缩到 3 步（上传函数/触发器/按需建集合）。
+- **改动文件**：common/auth.js + 12 函数 lib/（重同步）、autoUpload/index.js、tools/uploader/uploader.py、tools/cloud_stats.py、admin/admin.html、CLAUDE.md、README.md。
+- **验证**：独立进程三组矩阵 10 项断言全过——迁移（白名单✓/伪造拒✓/小程序dev✓/user乱入拒✓/uploader白名单✓）、严格（正确令牌✓/错误令牌拒+旧通道关✓/小程序dev不受影响✓）、严格uploader（对✓/错✗）。JS 语法/py_compile 全过。**踩坑记录**：config.js 的模块级 TTL 缓存会让同进程多场景测试互相污染——测配置相关逻辑必须分进程或 invalidateCache。
+- **安全语义说明（诚实账）**：迁移模式下 web/SCF 通道存在与 P1 前相同的「伪造白名单 openid」口子（攻击者需知道管理员 openid 串才能利用）；令牌一设即闭。用户单 owner 场景下接受此基线。
+
 ## 2026-11-16（4）P3 组织层设计稿 + 收尾：文档/约定全部落盘（概念成型重构代码侧完结）
 
 - **做了什么**：
