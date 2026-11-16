@@ -30,33 +30,18 @@ exports.main = async (event, context) => {
 
     console.log(`图片总数已达 ${imageLimit} 张，开始清理...`);
 
+    // 只清待审池（status=2 已废弃恒为空，历史分支删除）；按 createTime 倒序删最老的待审
     let deletedCount = 0;
     let failedCount = 0;
-    const imagesToDelete = [];
-
-    const rejectedImages = await db.collection('images')
-      .where({ status: STATUS.REJECTED })
+    const pendingImages = await db.collection('images')
+      .where({ status: STATUS.PENDING })
       .orderBy('createTime', 'desc')
       .limit(cleanupBatch)
       .get();
+    const imagesToDelete = pendingImages.data;
 
-    if (rejectedImages.data.length > 0) {
-      imagesToDelete.push(...rejectedImages.data);
-      console.log(`找到已拒绝图片 ${rejectedImages.data.length} 张`);
-    }
-
-    const remainingCount = cleanupBatch - imagesToDelete.length;
-    if (remainingCount > 0) {
-      const pendingImages = await db.collection('images')
-        .where({ status: STATUS.PENDING })
-        .orderBy('createTime', 'desc')
-        .limit(remainingCount)
-        .get();
-
-      if (pendingImages.data.length > 0) {
-        imagesToDelete.push(...pendingImages.data);
-        console.log(`从待审核补充 ${pendingImages.data.length} 张`);
-      }
+    if (imagesToDelete.length > 0) {
+      console.log(`从待审核取出 ${imagesToDelete.length} 张`);
     }
 
     console.log(`本次共清理 ${imagesToDelete.length} 张图片`);
@@ -87,8 +72,7 @@ exports.main = async (event, context) => {
       totalCount,
       deletedCount,
       failedCount,
-      deletedFromRejected: rejectedImages.data.length,
-      deletedFromPending: imagesToDelete.length - rejectedImages.data.length
+      deletedFromPending: imagesToDelete.length
     };
   } catch (err) {
     console.error('自动清理失败:', err);

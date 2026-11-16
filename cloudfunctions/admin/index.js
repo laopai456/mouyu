@@ -50,10 +50,10 @@ exports.main = async (event, context) => {
     }
 
     if (action === 'getStats') {
-      const [pending, approved, rejected, reviewApproved, reviewRejected] = await Promise.all([
+      // rejected 出自 reviews 流水（人工拒绝数）；status=2 已废弃恒为 0，不再统计
+      const [pending, approved, reviewApproved, reviewRejected] = await Promise.all([
         db.collection('images').where({ status: STATUS.PENDING }).count(),
         db.collection('images').where({ status: STATUS.APPROVED }).count(),
-        db.collection('images').where({ status: STATUS.REJECTED }).count(),
         db.collection('reviews').where({ action: 'approve' }).count().catch(() => ({ total: 0 })),
         db.collection('reviews').where({ action: 'reject' }).count().catch(() => ({ total: 0 }))
       ]);
@@ -63,10 +63,7 @@ exports.main = async (event, context) => {
         stats: {
           pending: pending.total,
           approved: approved.total,
-          rejected: rejected.total,
-          // 过审率出自 reviews 记录（人工审核口径），无记录时为 null
-          reviewApproved: reviewApproved.total,
-          reviewRejected: reviewRejected.total,
+          rejected: reviewRejected.total,
           approveRate: reviewTotal > 0 ? Math.round(reviewApproved.total / reviewTotal * 100) : null
         }
       };
@@ -249,26 +246,11 @@ exports.main = async (event, context) => {
         }
         patch.role = role;
       }
-      if (event.creditScore !== undefined) {
-        patch.creditScore = Number(event.creditScore);
-        if (Number.isNaN(patch.creditScore)) {
-          return { success: false, msg: 'creditScore 需要数字' };
-        }
-      }
       if (event.remark !== undefined) {
         patch.remark = String(event.remark);
       }
       await auth.upsertUser(db, targetOpenid, patch);
       console.log('[AUTH][INFO] setUser', targetOpenid, JSON.stringify(patch));
-      return { success: true };
-    }
-
-    if (action === 'setRole') {
-      // 兼容旧调用入口（等价 setUser 只改 role）
-      if (!targetOpenid || !role) {
-        return { success: false, msg: '缺少参数' };
-      }
-      await auth.upsertUser(db, targetOpenid, { role });
       return { success: true };
     }
 

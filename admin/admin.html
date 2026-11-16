@@ -2198,7 +2198,6 @@
             <div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #f0f0f0;">
               <div style="width:230px;flex-shrink:0;font-size:12px;word-break:break-all;" title="${u.openid}">${u.openid}</div>
               <select id="userRole-${u._id}" style="width:140px;padding:6px;border:1px solid #ddd;border-radius:6px;font-size:13px;">${roleOpts}</select>
-              <div style="flex-shrink:0;font-size:12px;color:#666;">信用<br><input type="number" id="userCredit-${u._id}" value="${u.creditScore !== undefined ? u.creditScore : 100}" style="width:55px;padding:6px;border:1px solid #ddd;border-radius:6px;font-size:13px;"></div>
               <div style="flex-shrink:0;font-size:12px;color:#666;">拒绝<br>${u.rejectCount || 0} 次</div>
               <input type="text" id="userRemark-${u._id}" value="${(u.remark || '').replace(/"/g, '&quot;')}" placeholder="备注"
                      style="flex:1;padding:6px 10px;border:1px solid #ddd;border-radius:6px;font-size:13px;">
@@ -2214,12 +2213,11 @@
 
     async function saveUser(docId, openid) {
       const role = document.getElementById('userRole-' + docId).value;
-      const creditScore = document.getElementById('userCredit-' + docId).value;
       const remark = document.getElementById('userRemark-' + docId).value;
       try {
         const res = await app.callFunction({
           name: 'admin',
-          data: { action: 'setUser', openid, role, creditScore, remark, adminOpenid: currentUser.openid }
+          data: { action: 'setUser', openid, role, remark, adminOpenid: currentUser.openid }
         });
         if (res.result && res.result.success) {
           console.log('[AUTH] 已保存用户', openid);

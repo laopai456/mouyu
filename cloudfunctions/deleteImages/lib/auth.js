@@ -129,7 +129,8 @@ async function authUploader(db, event) {
   return { ok: !!(legacyOpenid && envs.developer.includes(legacyOpenid)), via: 'legacy-openid' };
 }
 
-// users 文档 upsert：存在则 merge patch，不存在则建全量默认档（信用分/拒绝数默认值在此）
+// users 文档 upsert：存在则 merge patch，不存在则建默认档
+// （信用分规则未做——等第一个真实滥用场景出现再加，rejectCount 先按拒绝流水记账）
 async function upsertUser(db, openid, patch) {
   const now = Date.now();
   const res = await db.collection('users').where({ openid }).limit(1).get();
@@ -141,7 +142,7 @@ async function upsertUser(db, openid, patch) {
   }
   const add = await db.collection('users').add({
     data: Object.assign(
-      { openid, role: ROLES.USER, creditScore: 100, rejectCount: 0, createTime: now, updatedAt: now },
+      { openid, role: ROLES.USER, rejectCount: 0, createTime: now, updatedAt: now },
       patch
     )
   });

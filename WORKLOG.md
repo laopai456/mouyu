@@ -2,6 +2,18 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-11-16（6）KISS 死重清理：setRole 别名/死指标/死分支/信用分字段，四处减法
+
+- **背景**：用户以 DRY/KISS 质询重构意义，达成共识：落地已修的（部署）、削掉死重、没场景不铺抽象。本条是「削死重」的落地。
+- **四处减法**：
+  1. 删 admin `setRole` 兼容别名——全仓库无调用方（web 用 setUser，小程序不用）。
+  2. getStats 的 `rejected` 改口径——原统计 status=2 数量（该状态废弃恒为 0，纯误导），现出自 reviews 流水的人工拒绝数；顺带删掉冗余的 reviewApproved/reviewRejected 键（GUI 只消费 `pending`，已确认 gui.py:489 解析方式，兼容无虞）。stats 现为 `{pending, approved, rejected, approveRate}` 四键。
+  3. autoCleanup 删 status=2 死分支——该状态恒为空，原第一段查询每次白跑；现直接按 createTime 倒序清待审池。返回字段删 deletedFromRejected。
+  4. 删 creditScore 字段——写了默认值但零读取方。rejectCount 保留（拒绝流水真实在写）。auth.js upsertUser 默认档注释标明「信用规则等真实滥用场景」。
+- **改动文件**：admin/index.js、common/auth.js（+12 lib 重同步）、autoCleanup/index.js、admin/admin.html（用户 tab 删信用分输入列）、CLAUDE.md（autoCleanup/users 字段两行）。
+- **验证**：node --check 全过；grep 确认 creditScore/setRole/deletedFromRejected 零残留；gui.py 只读 pending 键已核实。
+- **遗留的结构性 DRY 债（挂账不动）**：admin.html 直读 db 与云函数双通道——等「收紧云数据库权限」或「大改 admin.html」时收口到云函数单口，现在不做（触发条件纪律）。
+
 ## 2026-11-16（5）修正：令牌从「门槛」降级为「升级开关」——迁移期 fail-soft，部署不再有顺序陷阱
 
 - **起因**（用户实测 GUI 报 `WARN 待审核数查询失败: 缺少 web_admin_token 配置`）：P1 把 fail-safe 收成了 fail-fast——cloud_stats 强制要求 config.json 新键、autoUpload/uploadFile 令牌未配置即拒绝，把「重构」变成了「不完成多步 bootstrap 一切停摆」。用户点破：**搞复杂了**。

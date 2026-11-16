@@ -23,7 +23,7 @@
 - **图片状态机**：status ∈ {0:待审核, 1:已通过, 2:已拒绝(废弃), 3:转发群组}（代码用 `lib/constants.js` 的 STATUS 枚举）。getRandomImage 只返 status=1，时间窗口按 `reviewTime` 判断（首次访问可看全部，后续只看 imageWindowDays 配置天内）。**拒绝不留 status=2**（「拒绝」走 deleteImages `addToBlacklist`＝md5 黑名单＋删记录＋reviews 流水；存量 status=2 已清零）。
 - **哈哈权重**：`laughCount` 越高展示概率越大（权重 = laughCount + 1，上限 laughWeightCap 配置，默认 15）。
 - **云数据库 where() 链式 bug**：多条件 where 可能丢条件 → 改用内存过滤（先 where status，再 filter reviewTime）。
-- **autoCleanup**：满 imageCapacity（默认 2000）张删 cleanupBatch（默认 200）张，优先删 status=2（遗留兼容，已无入口新增），不够再删 status=0，按 createTime 倒序。
+- **autoCleanup**：满 imageCapacity（默认 2000）张删 cleanupBatch（默认 200）张待审图（status=0，按 createTime 倒序；status=2 历史分支已删——该状态恒为空）。
 - **monthlyCleanup**：每月3号凌晨3点删「上上个月」及更早（`yearMonth <= 当前月-keepMonths` 累积式，默认保留 2 个月），**豁免 status=3 转发群组**（qqbot 滴灌池）；真删需鉴权（令牌或 developer，缺省拒绝 fail-safe），`dryRun` 只统计不删、免鉴权。
 - **weeklyGroupCleanup**：每周一凌晨3点清转发群组图（仅 status=3）：删 `createTime` 早于上周周一 00:00（北京时间）的，累积式=「上上周」及更早，保留当前周+上周；鉴权/dryRun 规则同 monthlyCleanup。腾讯 cron 星期域 **0=周日、1=周一**（`0 0 3 * * 1 *`），别按 Quartz 的 1=周日 写。
 - **令牌（升级开关）**：随时可在后台「系统配置」tab 设置 webAdminToken/uploaderToken（tools/uploader/config.json 对应小驼峰键同步填）。设了=严格模式（更安全）；不设=迁移模式照常工作。**部署云函数不需要先做任何准备**。
@@ -32,7 +32,7 @@
 
 ## 字段（关键集合）
 - images：`_id, fileID, status, dislikeCount, likeCount, laughCount, date(YYYY-MM-DD), yearMonth(YYYY-MM), createTime, reviewTime, md5, uploaderOpenid`
-- users（角色治理面）：`openid, role(developer|creator|user), creditScore(默认100), rejectCount, remark, createTime, updatedAt`
+- users（角色治理面）：`openid, role(developer|creator|user), rejectCount, remark, createTime, updatedAt`（信用分规则未做，等真实滥用场景）
 - reviews（审核流水）：`imageId, md5, uploaderOpenid, action(approve|reject|forward), reviewerOpenid, channel(web|miniprogram), reason, createTime`
 - config（参数 override，doc._id=键）：`value, updatedAt, updatedBy`
 - md5_blacklist / like_logs / dislike_logs / qrcode：原样未动
