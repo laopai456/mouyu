@@ -186,13 +186,13 @@ python uploader.py
 
 ## 部署步骤
 
-1. **部署云函数**：admin, getTempUrls, uploadFile, deleteImages, autoCleanup, autoUpload, getRandomImage, addImage, dislikeImage, likeImage, laughImage, monthlyCleanup, weeklyGroupCleanup
-
-2. **配置云函数权限**：未登录用户可调用
-
-3. **配置定时触发器**：autoCleanup 每天凌晨2点、monthlyCleanup 每月3号凌晨3点、weeklyGroupCleanup 每周一凌晨3点（触发器已写在各自 package.json 的 `triggers`，DevTools 中右键对应云函数 →「上传触发器」即可创建）
-
-4. **启动本地服务器**访问 Web 管理工具
+1. **建数据库集合**：config（权限**仅创建者可读写**，存令牌勿设所有人可读）、reviews（审核流水，默认权限即可）
+2. **先设令牌（bootstrap，顺序敏感）**：控制台→数据库→config 集合建两份文档 `{_id:"webAdminToken", value:"自定义串"}`、`{_id:"uploaderToken", value:"另一自定义串"}`；`tools/uploader/config.json` 补 `"uploader_token"` / `"web_admin_token"` 键（同值）。顺序反了 = web 后台/上传管道/GUI 计数被拒（fail-safe，属预期）
+3. **部署云函数**：admin, getTempUrls, uploadFile, deleteImages, autoCleanup, autoUpload, getRandomImage, addImage, dislikeImage, likeImage, laughImage, monthlyCleanup, weeklyGroupCleanup（改过 `cloudfunctions/common/` 时先跑 `node tools/sync_common.js` 再逐个重传）
+4. **配置云函数权限**：未登录用户可调用
+5. **配置定时触发器**：autoCleanup 每天凌晨2点、monthlyCleanup 每月3号凌晨3点、weeklyGroupCleanup 每周一凌晨3点（触发器已写在各自 package.json 的 `triggers`，DevTools 中右键对应云函数 →「上传触发器」即可创建）
+6. **同步角色种子**：部署后进后台「用户角色」tab 点「从环境变量同步角色」（把 ADMIN_OPENIDS 刷进 users 表）
+7. **启动本地服务器**访问 Web 管理工具（首次登录会 prompt 输 webAdminToken）
 
 ---
 
@@ -356,11 +356,11 @@ const filtered = result.data.filter(img => img.reviewTime >= time);
 | `admin/config.local.js` | 审核后台的环境 ID 与管理员 openid | 复制 `admin/config.local.example.js` 填入 |
 | `tools/config.local.json` | 判重审计脚本 `tools/db_dedup_check.js` 的配置 | 复制 `tools/config.local.example.json` 填入 |
 | `project.private.config.json` | 小程序真实 AppID（DevTools 优先读取，覆盖 project.config.json 的 touristappid） | 本地新建，写入 `"appid": "你的AppID"`，文件已被 gitignore |
-| 云函数环境变量 `ADMIN_OPENIDS` | admin / addImage / deleteImages / monthlyCleanup / weeklyGroupCleanup 的白名单（逗号分隔 openid；admin 另有 `CREATOR_OPENIDS`，缺省同 ADMIN） | 云开发控制台→云函数→配置→环境变量 |
+| 云函数环境变量 `ADMIN_OPENIDS` | 角色兜底白名单：developer 角色（逗号分隔 openid；`CREATOR_OPENIDS` 为 creator 兜底，缺省同 ADMIN）。users 表有档时以 users.role 优先，env 仅兜底 | 云开发控制台→云函数→配置→环境变量 |
 | 云函数环境变量 `ENV_ID` | cosUploadHandler 拼 fileID 用的环境 ID（缺失时安全跳过不写库） | 同上 |
 | 环境变量 `MOYU_ADMIN_URL` | tools/gui.py 的托管后台回退地址（打包 exe 不受影响） | 本地运行 gui.py 时设置 |
 
-云函数未配置 `ADMIN_OPENIDS` 时白名单为空，所有管理操作会被拒绝（fail-safe）。
+鉴权模型（2026-11 概念成型重构后）：小程序调用只信服务端 OPENID（角色按 users 表/env 白名单解析）；web 后台与 Python 工具（SCF 直调）走共享令牌——`config.webAdminToken`（admin/deleteImages/uploadFile/cloud_stats）与 `config.uploaderToken`（autoUpload），**令牌未配置 = 对应通道关闭（fail-safe）**。`event.adminOpenid` 只是记录用身份串，不参与鉴权。运行参数（7 天窗/容量阈值/每日限额等）统一走「配置中心」：`cloudfunctions/common/config.js` DEFAULTS + `config` 集合 override，后台「系统配置」tab 可改。
 
 ---
 

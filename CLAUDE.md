@@ -16,16 +16,26 @@
 - 自动上传：`pip install -r tools/uploader/requirements.txt && python tools/uploader/uploader.py`
 
 ## 关键约定（改云函数/数据时必看）
-- **图片状态机**：status ∈ {0:待审核, 1:已通过, 2:已拒绝(废弃), 3:转发群组}。getRandomImage 只返 status=1，时间窗口按 `reviewTime` 判断（首次访问可看全部，后续只看 7 天内 reviewTime）。**拒绝不留 status=2**（2026-10 起 admin 页面移除已拒绝视图；「拒绝」走 deleteImages `addToBlacklist`＝md5 黑名单＋删记录，云函数代码保持原样未改；存量 status=2 已清零）。
-- **哈哈权重**：`laughCount` 越高展示概率越大（权重 = laughCount + 1，上限 15 次有效）。
+- **公共模块（复制式）**：`cloudfunctions/common/` 是唯一源（config.js/constants.js/auth.js），`node tools/sync_common.js` 拷贝到各消费函数 `lib/`（副本提交入库）。**common 改动后必须重新 sync + 重传所有引用函数**（12 个）。禁止直接改 lib/ 下的副本。
+- **配置中心**：运行参数唯一命名源 = `common/config.js` 的 DEFAULTS + `config` 集合 override（doc._id=键）。改参数走 admin.html「系统配置」tab（listConfig/setConfig/resetConfig），实例缓存 60s TTL 后生效；集合不存在 fail-open 落默认。**config 集合权限必须「仅创建者可读写」**（存令牌，勿设所有人可读）。cron 触发器仍留各 package.json（基础设施层，运行时改不了）。
+- **角色与鉴权**：`common/auth.js` 唯一模块，角色 developer>creator>user；解析链 = users.role 优先 → env 白名单兜底（`ADMIN_OPENIDS` 语义即 developer，兼容期保留，缺省空=拒绝 fail-safe）。身份规则：wx 调用只信服务端 OPENID；web 后台/SCF 工具走共享令牌（`config.webAdminToken` → admin/deleteImages/uploadFile；`config.uploaderToken` → autoUpload；**未配置=通道关闭**）。`event.adminOpenid` 只是记录用身份串，不参与鉴权。users 是角色治理面（后台「用户角色」tab 可改），`syncEnvRoles` 从 env 刷种子。
+- **审核工作流**：每次人工审核落 `reviews` 集合（imageId/md5/action/reviewerOpenid/channel/reason/createTime），拒绝理由有落点，过审率指标数源。**拒绝双轴**：md5 黑名单（内容指纹轴，行为不变）+ users.rejectCount（人的信用轴，auto-uploader 不计）。写 reviews 用 .catch 吞错（集合未建时主流程不受影响）。
+- **图片状态机**：status ∈ {0:待审核, 1:已通过, 2:已拒绝(废弃), 3:转发群组}（代码用 `lib/constants.js` 的 STATUS 枚举）。getRandomImage 只返 status=1，时间窗口按 `reviewTime` 判断（首次访问可看全部，后续只看 imageWindowDays 配置天内）。**拒绝不留 status=2**（「拒绝」走 deleteImages `addToBlacklist`＝md5 黑名单＋删记录＋reviews 流水；存量 status=2 已清零）。
+- **哈哈权重**：`laughCount` 越高展示概率越大（权重 = laughCount + 1，上限 laughWeightCap 配置，默认 15）。
 - **云数据库 where() 链式 bug**：多条件 where 可能丢条件 → 改用内存过滤（先 where status，再 filter reviewTime）。
-- **autoCleanup**：满 2000 张删 200 张，优先删 status=2（遗留兼容，已无入口新增），不够再删 status=0，按 createTime 倒序。
-- **monthlyCleanup**：每月3号凌晨3点删「上上个月」及更早（`yearMonth <= 当前月-2` 累积式，保留当前月+上个月），**豁免 status=3 转发群组**（qqbot 滴灌池）；真删需 ADMIN_OPENIDS 白名单（缺省空=拒绝，fail-safe），`dryRun` 只统计不删、免白名单。
-- **weeklyGroupCleanup**：每周一凌晨3点清转发群组图（仅 status=3）：删 `createTime` 早于上周周一 00:00（北京时间）的，累积式=「上上周」及更早，保留当前周+上周；白名单/dryRun 规则同 monthlyCleanup。腾讯 cron 星期域 **0=周日、1=周一**（`0 0 3 * * 1 *`），别按 Quartz 的 1=周日 写。
+- **autoCleanup**：满 imageCapacity（默认 2000）张删 cleanupBatch（默认 200）张，优先删 status=2（遗留兼容，已无入口新增），不够再删 status=0，按 createTime 倒序。
+- **monthlyCleanup**：每月3号凌晨3点删「上上个月」及更早（`yearMonth <= 当前月-keepMonths` 累积式，默认保留 2 个月），**豁免 status=3 转发群组**（qqbot 滴灌池）；真删需鉴权（令牌或 developer，缺省拒绝 fail-safe），`dryRun` 只统计不删、免鉴权。
+- **weeklyGroupCleanup**：每周一凌晨3点清转发群组图（仅 status=3）：删 `createTime` 早于上周周一 00:00（北京时间）的，累积式=「上上周」及更早，保留当前周+上周；鉴权/dryRun 规则同 monthlyCleanup。腾讯 cron 星期域 **0=周日、1=周一**（`0 0 3 * * 1 *`），别按 Quartz 的 1=周日 写。
+- **令牌 bootstrap（部署顺序敏感）**：先在控制台→数据库建 config 文档 `{_id:"webAdminToken", value:"..."}` 和 `{_id:"uploaderToken", value:"..."}`，tools/uploader/config.json 补同名小驼峰键，**然后**再部署 12 个函数；顺序反了 = web 后台/上传管道/GUI 计数被拒（fail-safe，属预期）。
+- **组织层（仅设计）**：合集/专题概念已占位未实施，见 `docs/collections-design.md`；触发条件（第二个按用途取图场景出现）未到不动手。
 - **代码包排除**：`tools/ docs/ admin/ .trae/ *.py *.md .venv/` 不进小程序包（~300KB）。
 
-## 字段（images 表关键字段）
-`_id, fileID, status, dislikeCount, likeCount, laughCount, date(YYYY-MM-DD), yearMonth(YYYY-MM), createTime, reviewTime, md5`
+## 字段（关键集合）
+- images：`_id, fileID, status, dislikeCount, likeCount, laughCount, date(YYYY-MM-DD), yearMonth(YYYY-MM), createTime, reviewTime, md5, uploaderOpenid`
+- users（角色治理面）：`openid, role(developer|creator|user), creditScore(默认100), rejectCount, remark, createTime, updatedAt`
+- reviews（审核流水）：`imageId, md5, uploaderOpenid, action(approve|reject|forward), reviewerOpenid, channel(web|miniprogram), reason, createTime`
+- config（参数 override，doc._id=键）：`value, updatedAt, updatedBy`
+- md5_blacklist / like_logs / dislike_logs / qrcode：原样未动
 
 ## 字体版权（防侵权）
 - ✅ 可用：`-apple-system`、`PingFang SC`（苹果开源）、`HarmonyOS Sans`（华为开源）
