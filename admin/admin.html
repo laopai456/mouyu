@@ -463,6 +463,7 @@
         <button class="tab" onclick="switchTab('monthDelete')">按月份删除</button>
         <button class="tab" onclick="switchTab('config')">系统配置</button>
         <button class="tab" onclick="switchTab('users')">用户角色</button>
+        <button class="tab" onclick="switchTab('reviews')">审核记录</button>
       </div>
     </div>
     
@@ -602,6 +603,21 @@
             <button class="btn btn-primary btn-sm" onclick="addUser()">建档</button>
           </div>
           <div id="userListContainer"><div class="loading">加载中...</div></div>
+        </div>
+      </div>
+
+      <div id="reviewsTab" class="hidden">
+        <div class="image-list">
+          <h3>审核记录 <span id="reviewTotalBadge" style="color:#999;font-size:13px;"></span></h3>
+          <p style="color:#999;font-size:13px;margin-bottom:15px;">
+            每一次人工审核（通过/拒绝/转发）的流水：谁审的、渠道、理由、时间。拒绝历史从这里可追溯。
+          </p>
+          <div id="reviewListContainer"><div class="loading">加载中...</div></div>
+          <div style="margin-top:15px;text-align:center;">
+            <button class="btn btn-sm" id="reviewPrevBtn" onclick="loadReviews(reviewPage - 1)">← 上一页</button>
+            <span id="reviewPageInfo" style="color:#999;font-size:13px;margin:0 12px;"></span>
+            <button class="btn btn-sm" id="reviewNextBtn" onclick="loadReviews(reviewPage + 1)">下一页 →</button>
+          </div>
         </div>
       </div>
     </div>
@@ -1413,12 +1429,14 @@
 
     // 拒绝=md5黑名单+删记录，走已部署的 addToBlacklist（云函数零改动）
     async function rejectImage(imageId, status) {
+      const reason = window.prompt('拒绝理由（可留空，将记入审核记录）:') || '';
       try {
         const result = await app.callFunction({
           name: 'deleteImages',
           data: {
             action: 'addToBlacklist',
             imageIds: [imageId],
+            reason,
             adminOpenid: currentUser.openid
           }
         });
@@ -1694,6 +1712,7 @@
       document.getElementById('monthDeleteTab').classList.add('hidden');
       document.getElementById('configTab').classList.add('hidden');
       document.getElementById('usersTab').classList.add('hidden');
+      document.getElementById('reviewsTab').classList.add('hidden');
 
       if (tab === 'pending') {
         document.getElementById('pendingTab').classList.remove('hidden');
@@ -1716,6 +1735,9 @@
       } else if (tab === 'users') {
         document.getElementById('usersTab').classList.remove('hidden');
         loadUsers();
+      } else if (tab === 'reviews') {
+        document.getElementById('reviewsTab').classList.remove('hidden');
+        loadReviews(1);
       }
     }
     
@@ -1740,6 +1762,8 @@
           loadConfig();
         } else if (currentTab === 'users') {
           loadUsers();
+        } else if (currentTab === 'reviews') {
+          loadReviews();
         }
         console.log('INFO 重新载入完成:', currentTab);
       } finally {
@@ -2246,6 +2270,60 @@
         }
       } catch (err) {
         alert('同步失败: ' + (err.message || err));
+      }
+    }
+
+    // —— 审核记录（admin 云函数 listReviews；每次人工审核的流水）——
+    let reviewPage = 1;
+
+    const REVIEW_ACTION_BADGE = {
+      approve: '<span style="color:#52c41a;font-weight:500;">通过</span>',
+      reject: '<span style="color:#f5222d;font-weight:500;">拒绝</span>',
+      forward: '<span style="color:#fa8c16;font-weight:500;">转发</span>',
+    };
+
+    async function loadReviews(page) {
+      const container = document.getElementById('reviewListContainer');
+      reviewPage = Math.max(1, page || reviewPage || 1);
+      try {
+        const res = await app.callFunction({
+          name: 'admin',
+          data: { action: 'listReviews', page: reviewPage, adminOpenid: currentUser.openid }
+        });
+        if (!res.result || !res.result.success) {
+          container.innerHTML = '<div class="empty">加载失败</div>';
+          return;
+        }
+        const { total, page: cur, pageSize, list } = res.result;
+        document.getElementById('reviewTotalBadge').textContent = `共 ${total} 条`;
+        const totalPages = Math.max(1, Math.ceil(total / pageSize));
+        document.getElementById('reviewPageInfo').textContent = `${cur} / ${totalPages} 页`;
+        document.getElementById('reviewPrevBtn').disabled = cur <= 1;
+        document.getElementById('reviewNextBtn').disabled = cur >= totalPages;
+
+        if (list.length === 0) {
+          container.innerHTML = '<div class="empty">还没有审核记录，通过/拒绝图片后自动生成</div>';
+          return;
+        }
+        container.innerHTML = list.map(r => {
+          const badge = REVIEW_ACTION_BADGE[r.action] || r.action;
+          const time = formatDateFromTimestamp(r.createTime);
+          const reason = r.reason
+            ? `<span style="color:#333;">理由：${String(r.reason).replace(/</g, '&lt;')}</span>`
+            : '<span style="color:#ccc;">无理由</span>';
+          const reviewer = r.reviewerOpenid === 'web-token' ? 'web(令牌)' : (r.reviewerOpenid || '?');
+          return `
+            <div style="display:flex;align-items:baseline;gap:12px;padding:9px 0;border-bottom:1px solid #f0f0f0;font-size:13px;">
+              <span style="width:120px;flex-shrink:0;color:#999;">${time}</span>
+              <span style="width:52px;flex-shrink:0;">${badge}</span>
+              <span style="flex:1;">${reason}</span>
+              <span style="width:150px;flex-shrink:0;color:#999;font-size:12px;word-break:break-all;" title="${r.imageId || ''}">图 ${(r.imageId || '').slice(-8)}</span>
+              <span style="width:140px;flex-shrink:0;color:#bbb;font-size:12px;" title="${reviewer}">审：${reviewer.slice(0, 12)}${reviewer.length > 12 ? '…' : ''}（${r.channel === 'web' ? 'web' : '小程序'}）</span>
+            </div>`;
+        }).join('');
+      } catch (err) {
+        console.error('加载审核记录失败', err);
+        container.innerHTML = '<div class="empty">加载失败: ' + (err.message || err) + '</div>';
       }
     }
 

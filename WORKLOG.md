@@ -2,6 +2,19 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-11-16（3）P2 审核工作流层——reviews 集合落地，拒绝历史有了落点（概念成型第三阶段）
+
+- **做了什么**：
+  - 新集合 `reviews`：`{imageId, md5, uploaderOpenid, action: approve|reject|forward, reviewerOpenid, channel: web|miniprogram, reason, createTime}`——谁拒的/为什么/何时终于有地方挂。
+  - 写入点两个：`admin.review`（通过/转发/拒绝，拒绝时同款 md5 黑名单逻辑不变）+ `deleteImages.addToBlacklist`（action=reject，理由可空，channel 按 OPENID 有无自动判 web/小程序）。**md5_blacklist 行为完全不变**（内容指纹轴），users.rejectCount `_.inc(1)`（人的信用轴，auto-uploader 管道批次不算人头）——两轴并存。
+  - admin 新 action：`listReviews`（20 条/页倒序分页）；getStats 扩展 `reviewApproved/reviewRejected/approveRate`（过审率出自 reviews 人工口径，无记录=null；cloud_stats.py 透传多余键无害，GUI 兼容）。
+  - admin.html：拒绝时 prompt 理由（可空）；新增「审核记录」tab（分页流水：时间/动作徽章/理由/图短id/审核人+渠道）。
+  - pages/admin/admin.js：拒绝前 `wx.showModal editable` 收可选理由（低版本基础库 fail-open 直接拒）。
+- **改动文件**：cloudfunctions/admin/index.js、cloudfunctions/deleteImages/index.js、admin/admin.html、pages/admin/admin.js。
+- **验证**（本地，云端部署待做）：admin/deleteImages/pages-admin `node --check` 过；admin.html 内联脚本解析过；lib 36 文件同步一致（本阶段 common 无改动）。
+- **部署注意**：需在控制台建 **reviews** 集合（权限默认「仅创建者可读写」即可——云函数侧写，web 后台只经 listReviews 云函数读）；写 reviews 用 `.catch` 吞错（集合未建时审核主流程不受影响，只丢流水，日志 [REVIEW][WARN]）。
+- **下一步**：部署后拒绝一张图验证 reviews 落记录 + rejectCount+1；继续 P3 组织层设计文档。
+
 ## 2026-11-16（2）P1 角色层落地——users 治理面 + 鉴权收口 + 修 openid 伪造漏洞（概念成型第二阶段）
 
 - **做了什么**：

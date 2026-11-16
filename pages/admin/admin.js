@@ -162,12 +162,27 @@ Page({
     }
     if (!this.data.currentImage) return;
 
+    // 拒绝理由可选，随审核记录落 reviews（谁拒的/为什么/何时）
+    let reason = '';
+    try {
+      const modal = await wx.showModal({
+        title: '拒绝这张图？',
+        content: 'md5 将加入黑名单并删除记录',
+        editable: true,
+        placeholderText: '拒绝理由（可空）'
+      });
+      if (!modal.confirm) return;
+      reason = (modal.content || '').trim();
+    } catch (e) {
+      // 低版本基础库不支持 editable 弹窗时直接拒绝（无理由）
+    }
+
     const imageId = this.data.currentImage._id;
     try {
-      // 拒绝=md5黑名单+删记录，走已部署的 addToBlacklist（云函数零改动）
+      // 拒绝=md5黑名单+删记录+审核记录
       await wx.cloud.callFunction({
         name: 'deleteImages',
-        data: { action: 'addToBlacklist', imageIds: [imageId] }
+        data: { action: 'addToBlacklist', imageIds: [imageId], reason }
       });
       wx.showToast({ title: '已拒绝', icon: 'success' });
 

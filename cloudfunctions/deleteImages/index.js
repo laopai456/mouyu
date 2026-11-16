@@ -6,9 +6,10 @@ const { STATUS } = require('./lib/constants.js');
 const auth = require('./lib/auth.js');
 
 const db = cloud.database();
+const _ = db.command;
 
 exports.main = async (event, context) => {
-  const { action, imageIds, id, md5, adminOpenid } = event;
+  const { action, imageIds, id, md5, reason, adminOpenid } = event;
   const { OPENID } = cloud.getWXContext();
 
   // 鉴权：web/SCF 令牌通道 或 小程序 OPENID developer 角色（adminOpenid 仅作记录用身份串）
@@ -66,6 +67,9 @@ exports.main = async (event, context) => {
     let successCount = 0;
     let failCount = 0;
     const now = Date.now();
+    // 拒绝理由与渠道随审核记录落 reviews（理由可空）
+    const rejectReason = String(reason || '');
+    const channel = OPENID ? 'miniprogram' : 'web';
 
     for (const id of imageIds) {
       try {
@@ -92,6 +96,32 @@ exports.main = async (event, context) => {
         }
 
         await db.collection('images').doc(id).remove();
+
+        // 审核记录：拒绝历史落 reviews（谁拒的/为什么/何时）
+        await db.collection('reviews').add({
+          data: {
+            imageId: id,
+            md5: image.md5,
+            uploaderOpenid: image.uploaderOpenid || '',
+            action: 'reject',
+            reviewerOpenid: requestOpenid,
+            channel,
+            reason: rejectReason,
+            createTime: now,
+          }
+        }).catch(err => console.warn('[DELETE][WARN] write review record failed:', err.message));
+
+        // 人的信用轴：给上传者记一笔拒绝（auto-uploader 是管道批次不算人头）
+        if (image.uploaderOpenid && image.uploaderOpenid !== 'auto-uploader') {
+          try {
+            await auth.upsertUser(db, image.uploaderOpenid, {});
+            await db.collection('users').where({ openid: image.uploaderOpenid })
+              .update({ data: { rejectCount: _.inc(1), updatedAt: now } });
+          } catch (e) {
+            console.warn('[DELETE][WARN] rejectCount inc failed:', e.message);
+          }
+        }
+
         successCount++;
       } catch (err) {
         console.error('加入黑名单失败', id, err);

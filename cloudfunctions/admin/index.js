@@ -7,9 +7,10 @@ const { STATUS } = require('./lib/constants.js');
 const auth = require('./lib/auth.js');
 
 const db = cloud.database();
+const _ = db.command;
 
 exports.main = async (event, context) => {
-  const { action, imageId, status, key, value, openid: targetOpenid, role, adminOpenid } = event;
+  const { action, imageId, status, key, value, reason, openid: targetOpenid, role, adminOpenid } = event;
   const { OPENID } = cloud.getWXContext();
 
   // 鉴权：web/SCF 令牌通道 或 小程序 OPENID 角色通道（adminOpenid 仅作记录用身份串）
@@ -49,17 +50,24 @@ exports.main = async (event, context) => {
     }
 
     if (action === 'getStats') {
-      const [pending, approved, rejected] = await Promise.all([
+      const [pending, approved, rejected, reviewApproved, reviewRejected] = await Promise.all([
         db.collection('images').where({ status: STATUS.PENDING }).count(),
         db.collection('images').where({ status: STATUS.APPROVED }).count(),
-        db.collection('images').where({ status: STATUS.REJECTED }).count()
+        db.collection('images').where({ status: STATUS.REJECTED }).count(),
+        db.collection('reviews').where({ action: 'approve' }).count().catch(() => ({ total: 0 })),
+        db.collection('reviews').where({ action: 'reject' }).count().catch(() => ({ total: 0 }))
       ]);
+      const reviewTotal = reviewApproved.total + reviewRejected.total;
       return {
         success: true,
         stats: {
           pending: pending.total,
           approved: approved.total,
-          rejected: rejected.total
+          rejected: rejected.total,
+          // 过审率出自 reviews 记录（人工审核口径），无记录时为 null
+          reviewApproved: reviewApproved.total,
+          reviewRejected: reviewRejected.total,
+          approveRate: reviewTotal > 0 ? Math.round(reviewApproved.total / reviewTotal * 100) : null
         }
       };
     }
@@ -158,7 +166,50 @@ exports.main = async (event, context) => {
           reviewTime: Date.now(),
         }
       });
+
+      // 审核记录：拒绝历史有了落点（谁拒的/为什么/何时），也是过审率等指标的数源
+      const reviewAction = status === STATUS.APPROVED ? 'approve'
+        : status === STATUS.FORWARD ? 'forward'
+        : status === STATUS.REJECTED ? 'reject' : 'other';
+      await db.collection('reviews').add({
+        data: {
+          imageId,
+          md5: (image && image.md5) || '',
+          uploaderOpenid: (image && image.uploaderOpenid) || '',
+          action: reviewAction,
+          reviewerOpenid: requestOpenid,
+          channel: OPENID ? 'miniprogram' : 'web',
+          reason: String(reason || ''),
+          createTime: Date.now(),
+        }
+      }).catch(err => console.warn('[REVIEW][WARN] write review record failed:', err.message));
+
+      // 人的信用轴：人工拒绝给上传者记一笔（auto-uploader 是管道批次不算人头）
+      if (status === STATUS.REJECTED && image && image.uploaderOpenid && image.uploaderOpenid !== 'auto-uploader') {
+        try {
+          await auth.upsertUser(db, image.uploaderOpenid, {});
+          await db.collection('users').where({ openid: image.uploaderOpenid })
+            .update({ data: { rejectCount: _.inc(1), updatedAt: Date.now() } });
+        } catch (e) {
+          console.warn('[REVIEW][WARN] rejectCount inc failed:', e.message);
+        }
+      }
+
       return { success: true };
+    }
+
+    if (action === 'listReviews') {
+      const page = Math.max(1, Number(event.page) || 1);
+      const pageSize = 20;
+      const [countRes, listRes] = await Promise.all([
+        db.collection('reviews').count(),
+        db.collection('reviews')
+          .orderBy('createTime', 'desc')
+          .skip((page - 1) * pageSize)
+          .limit(pageSize)
+          .get()
+      ]);
+      return { success: true, total: countRes.total, page, pageSize, list: listRes.data };
     }
 
     // —— 用户/角色管理（users 表为角色唯一治理面；env 白名单是兜底不是治理面）——
