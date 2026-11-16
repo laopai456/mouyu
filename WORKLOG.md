@@ -2,6 +2,20 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-11-16 P0 配置中心落地——运行参数唯一命名源（概念成型重构第一阶段）
+
+- **背景**：四层概念成型重构（角色/配置/审核流/组织）plan 已批。P0 先铺公共层骨架 + 配置单源。组织层只出设计文档、鉴权做全套加固为 plan 默认范围。
+- **做了什么**：
+  - 新建 `cloudfunctions/common/`（唯一源）：`config.js`（DEFAULTS 字典 + getAllConfig/getConfig + 实例级 60s TTL 缓存 + invalidateCache；config 集合只存 override，doc._id=配置键；集合不存在 fail-open 落默认）、`constants.js`（STATUS 枚举 0/1/2/3 + COLLECTIONS 名）。
+  - 新建 `tools/sync_common.js`：复制式公共模块同步（common/ → 各函数 lib/，零 npm file: 魔法，任何部署路径可靠；lib/ 副本提交进 git）。
+  - `admin` 云函数新增 action：`listConfig`（生效值+默认/覆盖来源标记+token 掩码）、`setConfig`（键白名单校验+类型对齐+失效缓存）、`resetConfig`（删 override 还原默认）。
+  - 7 个消费函数接入配置：getRandomImage（imageWindowDays/randomMaxCount）、autoCleanup（imageCapacity/cleanupBatch）、laughImage（laughWeightCap）、likeImage/dislikeImage（每日限+踩图扣权重）、addImage（dailyUploadLimit）、monthlyCleanup（keepMonths 改为传参）；admin pageSize 同步接入。散落的 status 魔法数换 STATUS 枚举。
+  - `admin/admin.html` 新增「系统配置」tab（列表/改值/还原默认，令牌不回显）。
+  - cron 触发器仍留各 package.json（基础设施层，运行时改不了）。
+- **改动文件**：cloudfunctions/common/*（新）、tools/sync_common.js（新）、12 个云函数 lib/ 副本（新，构建产物入库）、8 个 index.js（getRandomImage/autoCleanup/laughImage/likeImage/dislikeImage/addImage/monthlyCleanup/admin）、admin/admin.html。
+- **验证**（本地，云端部署待做）：12 函数 sync 全部成功；全部改动 JS `node --check` 过；config.js mock 三场景过（override 解析/默认回退/集合缺失 fail-open + TTL 缓存命中）；admin.html 内联脚本提取后 `node --check` 过。
+- **下一步**：①用户 DevTools 逐个「上传并部署：云端安装依赖」8 个改动函数（lib/ 已就位）；②控制台建 `config` 集合（权限**仅创建者可读写**，含令牌勿设所有人可读）；③后台改 imageWindowDays=1 验证生效后还原；④继续 P1 角色层。
+
 ## 2026-11-12（补3）煎蛋爬虫断系统代理劫持——节点抖动不再陪葬国内直连流量
 
 - **现象**（用户贴 13:56-14:05 日志）：`JANDAN_BACKOFF ProxyError('Unable to connect to proxy', RemoteDisconnected)` + 一次 SSLError(SSLEOF)；其间 IMG_SKIP 无效资源若干（无害，既有档案）。

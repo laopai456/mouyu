@@ -2,6 +2,9 @@ const cloud = require('wx-server-sdk');
 
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
+const { DEFAULTS, getAllConfig, invalidateCache } = require('./lib/config.js');
+const { STATUS } = require('./lib/constants.js');
+
 const db = cloud.database();
 
 // 白名单读环境变量（云开发控制台→云函数→配置→环境变量，逗号分隔；未配置=空名单=拒绝管理操作）
@@ -28,7 +31,7 @@ function getUserRole(openid) {
 }
 
 exports.main = async (event, context) => {
-  const { action, imageId, status, openid: targetOpenid, role, adminOpenid } = event;
+  const { action, imageId, status, key, value, openid: targetOpenid, role, adminOpenid } = event;
   const { OPENID } = cloud.getWXContext();
 
   const requestOpenid = adminOpenid || OPENID;
@@ -48,7 +51,7 @@ exports.main = async (event, context) => {
 
     if (action === 'getPending') {
       const res = await db.collection('images')
-        .where({ status: 0 })
+        .where({ status: STATUS.PENDING })
         .orderBy('createTime', 'desc')
         .get();
       return { success: true, list: res.data };
@@ -56,16 +59,16 @@ exports.main = async (event, context) => {
 
     if (action === 'getPendingCount') {
       const res = await db.collection('images')
-        .where({ status: 0 })
+        .where({ status: STATUS.PENDING })
         .count();
       return { success: true, count: res.total };
     }
 
     if (action === 'getStats') {
       const [pending, approved, rejected] = await Promise.all([
-        db.collection('images').where({ status: 0 }).count(),
-        db.collection('images').where({ status: 1 }).count(),
-        db.collection('images').where({ status: 2 }).count()
+        db.collection('images').where({ status: STATUS.PENDING }).count(),
+        db.collection('images').where({ status: STATUS.APPROVED }).count(),
+        db.collection('images').where({ status: STATUS.REJECTED }).count()
       ]);
       return {
         success: true,
@@ -78,20 +81,78 @@ exports.main = async (event, context) => {
     }
 
     if (action === 'getList') {
-      const s = status !== undefined ? status : 0;
+      const pageSize = (await getAllConfig(db)).adminListPageSize;
+      const s = status !== undefined ? status : STATUS.PENDING;
       const res = await db.collection('images')
         .where({ status: s })
         .orderBy('createTime', 'desc')
-        .limit(50)
+        .limit(pageSize)
         .get();
       return { success: true, list: res.data };
+    }
+
+    // —— 配置中心：DEFAULTS 在 common/config.js（唯一源），config 集合只存 override ——
+    if (action === 'listConfig') {
+      const [effective, overrideRes] = await Promise.all([
+        getAllConfig(db),
+        db.collection('config').get().catch(() => ({ data: [] })),
+      ]);
+      const hasOverride = {};
+      overrideRes.data.forEach(doc => { hasOverride[doc._id] = true; });
+      const SECRET_KEYS = ['webAdminToken', 'uploaderToken'];
+      const items = Object.keys(DEFAULTS).map(k => {
+        const secret = SECRET_KEYS.includes(k);
+        const has = !!hasOverride[k];
+        return {
+          key: k,
+          value: secret ? (effective[k] ? '******（已设置）' : '（未设置）') : effective[k],
+          isDefault: !has,
+          isSecret: secret,
+        };
+      });
+      return { success: true, items };
+    }
+
+    if (action === 'setConfig') {
+      if (!(key in DEFAULTS)) {
+        return { success: false, msg: `未知配置键: ${key}` };
+      }
+      // 类型与默认值对齐：数字键强制 Number，其余强制字符串
+      let normalized = value;
+      if (typeof DEFAULTS[key] === 'number') {
+        normalized = Number(value);
+        if (Number.isNaN(normalized)) {
+          return { success: false, msg: `配置 ${key} 需要数字` };
+        }
+      } else {
+        normalized = String(value === undefined || value === null ? '' : value);
+        if (normalized === '' && DEFAULTS[key] !== '') {
+          return { success: false, msg: `配置 ${key} 不能为空，如需还原请用 resetConfig` };
+        }
+      }
+      await db.collection('config').doc(key).set({
+        data: { value: normalized, updatedAt: Date.now(), updatedBy: requestOpenid }
+      });
+      invalidateCache();
+      console.log('[CONFIG][INFO] set', key, '=', key.includes('Token') ? '******' : normalized);
+      return { success: true, key, value: normalized };
+    }
+
+    if (action === 'resetConfig') {
+      if (!(key in DEFAULTS)) {
+        return { success: false, msg: `未知配置键: ${key}` };
+      }
+      await db.collection('config').doc(key).remove().catch(() => {});
+      invalidateCache();
+      console.log('[CONFIG][INFO] reset', key, '-> default');
+      return { success: true, key, value: DEFAULTS[key] };
     }
 
     if (action === 'review') {
       const imageRes = await db.collection('images').doc(imageId).get();
       const image = imageRes.data;
 
-      if (status === 2 && image && image.md5) {
+      if (status === STATUS.REJECTED && image && image.md5) {
         const existRes = await db.collection('md5_blacklist')
           .where({ md5: image.md5 })
           .count();

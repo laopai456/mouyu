@@ -2,37 +2,42 @@ const cloud = require('wx-server-sdk');
 
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
-const db = cloud.database();
+const { getConfig } = require('./lib/config.js');
+const { STATUS } = require('./lib/constants.js');
 
-const IMAGE_LIMIT = 2000;
-const DELETE_COUNT = 200;
+const db = cloud.database();
 
 exports.main = async (event, context) => {
   try {
+    const [imageLimit, cleanupBatch] = await Promise.all([
+      getConfig(db, 'imageCapacity'),
+      getConfig(db, 'cleanupBatch'),
+    ]);
+
     const countRes = await db.collection('images').count();
     const totalCount = countRes.total;
 
     console.log(`当前图片总数: ${totalCount}`);
 
-    if (totalCount < IMAGE_LIMIT) {
+    if (totalCount < imageLimit) {
       return {
         success: true,
-        message: `图片总数 ${totalCount} 未达到 ${IMAGE_LIMIT} 张，无需清理`,
+        message: `图片总数 ${totalCount} 未达到 ${imageLimit} 张，无需清理`,
         totalCount,
         deletedCount: 0
       };
     }
 
-    console.log(`图片总数已达 ${IMAGE_LIMIT} 张，开始清理...`);
+    console.log(`图片总数已达 ${imageLimit} 张，开始清理...`);
 
     let deletedCount = 0;
     let failedCount = 0;
     const imagesToDelete = [];
 
     const rejectedImages = await db.collection('images')
-      .where({ status: 2 })
+      .where({ status: STATUS.REJECTED })
       .orderBy('createTime', 'desc')
-      .limit(DELETE_COUNT)
+      .limit(cleanupBatch)
       .get();
 
     if (rejectedImages.data.length > 0) {
@@ -40,10 +45,10 @@ exports.main = async (event, context) => {
       console.log(`找到已拒绝图片 ${rejectedImages.data.length} 张`);
     }
 
-    const remainingCount = DELETE_COUNT - imagesToDelete.length;
+    const remainingCount = cleanupBatch - imagesToDelete.length;
     if (remainingCount > 0) {
       const pendingImages = await db.collection('images')
-        .where({ status: 0 })
+        .where({ status: STATUS.PENDING })
         .orderBy('createTime', 'desc')
         .limit(remainingCount)
         .get();

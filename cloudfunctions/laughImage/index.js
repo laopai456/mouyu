@@ -2,17 +2,20 @@ const cloud = require('wx-server-sdk');
 
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
+const { getConfig } = require('./lib/config.js');
+
 const db = cloud.database();
 
 exports.main = async (event, context) => {
   try {
     const { imageId, laughCount } = event;
+    const laughWeightCap = await getConfig(db, 'laughWeightCap');
 
     if (!imageId) {
       return { success: false, msg: '参数错误' };
     }
 
-    if (typeof laughCount !== 'number' || laughCount < 0 || laughCount > 15) {
+    if (typeof laughCount !== 'number' || laughCount < 0 || laughCount > laughWeightCap) {
       return { success: false, msg: '计数不合法' };
     }
 

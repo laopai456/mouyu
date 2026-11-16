@@ -461,6 +461,7 @@
         <button class="tab" onclick="switchTab('passed')">已通过</button>
         <button class="tab" onclick="switchTab('forward')">转发群组</button>
         <button class="tab" onclick="switchTab('monthDelete')">按月份删除</button>
+        <button class="tab" onclick="switchTab('config')">系统配置</button>
       </div>
     </div>
     
@@ -565,6 +566,17 @@
           <h3>按月份删除图片</h3>
           <p style="color:#999;font-size:13px;margin-bottom:20px;">选择月份后将删除该月所有图片（包括待审核、已通过、转发群组），操作不可撤销。</p>
           <div id="monthListContainer"><div class="loading">加载中...</div></div>
+        </div>
+      </div>
+
+      <div id="configTab" class="hidden">
+        <div class="image-list">
+          <h3>系统配置</h3>
+          <p style="color:#999;font-size:13px;margin-bottom:15px;">
+            运行参数唯一源：代码默认值 + config 集合覆盖，改动约 60 秒内全量生效（实例缓存 TTL）。
+            令牌保存后不回显。首次使用前需在云开发控制台创建 <b>config</b> 集合（权限保持「仅创建者可读写」，含令牌，勿设为所有人可读）。
+          </p>
+          <div id="configListContainer"><div class="loading">加载中...</div></div>
         </div>
       </div>
     </div>
@@ -1631,6 +1643,7 @@
       document.getElementById('forwardTab').classList.add('hidden');
       document.getElementById('qrcodeTab').classList.add('hidden');
       document.getElementById('monthDeleteTab').classList.add('hidden');
+      document.getElementById('configTab').classList.add('hidden');
 
       if (tab === 'pending') {
         document.getElementById('pendingTab').classList.remove('hidden');
@@ -1647,6 +1660,9 @@
       } else if (tab === 'monthDelete') {
         document.getElementById('monthDeleteTab').classList.remove('hidden');
         loadMonthList();
+      } else if (tab === 'config') {
+        document.getElementById('configTab').classList.remove('hidden');
+        loadConfig();
       }
     }
     
@@ -1667,6 +1683,8 @@
           loadQRCode();
         } else if (currentTab === 'monthDelete') {
           loadMonthList();
+        } else if (currentTab === 'config') {
+          loadConfig();
         }
         console.log('INFO 重新载入完成:', currentTab);
       } finally {
@@ -1972,7 +1990,108 @@
       loadMonthList();
       loadStats();
     }
-    
+
+    // —— 系统配置（配置中心：admin 云函数 listConfig/setConfig/resetConfig）——
+    const CONFIG_LABELS = {
+      imageWindowDays: '随机图时间窗（天）',
+      randomMaxCount: '单次拉图上限（张）',
+      laughWeightCap: '哈哈权重上限',
+      dislikeLaughPenalty: '踩图扣减权重',
+      dailyLikeLimit: '每日送花上限',
+      dailyDislikeLimit: '每日点踩上限',
+      dailyUploadLimit: '每日上传上限（非开发者）',
+      imageCapacity: '容量阈值（张）',
+      cleanupBatch: '清理批量（张）',
+      keepMonths: '月度清理保留月数',
+      adminListPageSize: '后台列表页大小',
+      webAdminToken: 'Web 后台令牌',
+      uploaderToken: '上传管道令牌',
+    };
+
+    async function loadConfig() {
+      const container = document.getElementById('configListContainer');
+      try {
+        const res = await app.callFunction({
+          name: 'admin',
+          data: { action: 'listConfig', adminOpenid: currentUser.openid }
+        });
+        if (!res.result || !res.result.success) {
+          container.innerHTML = '<div class="empty">加载失败</div>';
+          return;
+        }
+        const rows = res.result.items.map(item => {
+          const label = CONFIG_LABELS[item.key] || item.key;
+          const source = item.isDefault
+            ? '<span style="color:#999;font-size:12px;">默认</span>'
+            : '<span style="color:#fa8c16;font-size:12px;">已覆盖</span>';
+          const inputPlaceholder = item.isSecret ? (String(item.value).includes('已设置') ? '输入新值改密，留空不改' : '输入令牌') : '';
+          return `
+            <div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #f0f0f0;">
+              <div style="width:220px;flex-shrink:0;">
+                <div style="font-weight:500;">${label}</div>
+                <div style="color:#bbb;font-size:12px;">${item.key}</div>
+              </div>
+              <input type="text" id="configInput-${item.key}" value="${item.isSecret ? '' : item.value}"
+                     placeholder="${inputPlaceholder}"
+                     style="flex:1;padding:8px 10px;border:1px solid #ddd;border-radius:6px;font-size:13px;">
+              <div style="width:60px;text-align:center;flex-shrink:0;">${source}</div>
+              <button class="btn btn-primary btn-sm" onclick="saveConfigItem('${item.key}', ${item.isSecret})">保存</button>
+              <button class="btn btn-sm" onclick="resetConfigItem('${item.key}')" ${item.isDefault ? 'disabled style="opacity:.4;"' : ''}>还原</button>
+            </div>`;
+        }).join('');
+        container.innerHTML = rows;
+      } catch (err) {
+        console.error('加载系统配置失败', err);
+        container.innerHTML = '<div class="empty">加载失败: ' + (err.message || err) + '</div>';
+      }
+    }
+
+    async function saveConfigItem(key, isSecret) {
+      const input = document.getElementById('configInput-' + key);
+      if (!input) return;
+      let value = input.value.trim();
+      if (isSecret && value === '') {
+        alert('令牌为空则不改；如需清除请用「还原」');
+        return;
+      }
+      if (!isSecret && value === '') {
+        alert('值不能为空；如需恢复默认请用「还原」');
+        return;
+      }
+      try {
+        const res = await app.callFunction({
+          name: 'admin',
+          data: { action: 'setConfig', key, value, adminOpenid: currentUser.openid }
+        });
+        if (res.result && res.result.success) {
+          console.log('[CONFIG] 已保存', key);
+          loadConfig();
+        } else {
+          alert('保存失败: ' + (res.result && res.result.msg || '未知错误'));
+        }
+      } catch (err) {
+        alert('保存失败: ' + (err.message || err));
+      }
+    }
+
+    async function resetConfigItem(key) {
+      if (!confirm(`确定把 ${key} 还原为代码默认值？`)) return;
+      try {
+        const res = await app.callFunction({
+          name: 'admin',
+          data: { action: 'resetConfig', key, adminOpenid: currentUser.openid }
+        });
+        if (res.result && res.result.success) {
+          console.log('[CONFIG] 已还原', key);
+          loadConfig();
+        } else {
+          alert('还原失败: ' + (res.result && res.result.msg || '未知错误'));
+        }
+      } catch (err) {
+        alert('还原失败: ' + (err.message || err));
+      }
+    }
+
     init();
   </script>
   <!-- 来源群名本地映射（qqbot qq_collector 自动生成/周期更新，覆盖合并进 SOURCE_GROUPS）；

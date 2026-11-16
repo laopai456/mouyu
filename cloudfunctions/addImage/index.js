@@ -2,6 +2,9 @@ const cloud = require('wx-server-sdk');
 
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
+const { getConfig } = require('./lib/config.js');
+const { STATUS } = require('./lib/constants.js');
+
 const db = cloud.database();
 
 // 白名单读环境变量（云开发控制台→云函数→配置→环境变量，逗号分隔；未配置=空名单=拒绝管理操作）
@@ -30,6 +33,7 @@ exports.main = async (event, context) => {
     const month = now.getMonth() + 1;
     const yearMonth = `${year}-${String(month).padStart(2, '0')}`;
     const today = now.toISOString().split('T')[0];
+    const dailyUploadLimit = await getConfig(db, 'dailyUploadLimit');
 
     if (!canUpload(OPENID)) {
       return { success: false, msg: '无上传权限' };
@@ -38,7 +42,7 @@ exports.main = async (event, context) => {
     if (md5) {
       // status: 0待审 1过审 2拒绝 3转发群组——3 也算重复，防止勾转后同图再入库
       const [existRes, blacklistRes] = await Promise.all([
-        db.collection('images').where({ md5, status: db.command.in([0, 1, 2, 3]) }).count(),
+        db.collection('images').where({ md5, status: db.command.in([STATUS.PENDING, STATUS.APPROVED, STATUS.REJECTED, STATUS.FORWARD]) }).count(),
         db.collection('md5_blacklist').where({ md5 }).count()
       ]);
 
@@ -55,8 +59,8 @@ exports.main = async (event, context) => {
         .where({ uploaderOpenid: OPENID, date: today })
         .count();
 
-      if (countRes.total >= 9) {
-        return { success: false, msg: '今天上传次数已达上限（9张）' };
+      if (countRes.total >= dailyUploadLimit) {
+        return { success: false, msg: `今天上传次数已达上限（${dailyUploadLimit}张）` };
       }
     }
 
@@ -66,7 +70,7 @@ exports.main = async (event, context) => {
         url: fileID,
         md5: md5 || '',
         uploaderOpenid: OPENID,
-        status: 1,
+        status: STATUS.APPROVED,
         dislikeCount: 0,
         likeCount: 0,
         laughCount: 0,

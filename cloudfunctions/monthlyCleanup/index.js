@@ -2,12 +2,13 @@ const cloud = require('wx-server-sdk');
 
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
+const { getConfig } = require('./lib/config.js');
+const { STATUS } = require('./lib/constants.js');
+
 const db = cloud.database();
 const _ = db.command;
 
 const BATCH_SIZE = 100;
-// 保留当前月与上个月；每月3号跑时正好删掉「上上个月」及更早（累积式，漏跑下月自动补上）
-const KEEP_MONTHS = 2;
 // 云函数上限 60s，提前收尾返回，剩余部分留给下次触发/手动再跑
 const SOFT_DEADLINE_MS = 50 * 1000;
 
@@ -16,16 +17,17 @@ const SOFT_DEADLINE_MS = 50 * 1000;
 // DevTools 控制台手动真删时 OPENID 为空，需在测试事件里带 adminOpenid，且云端已配 ADMIN_OPENIDS。
 const ADMIN_OPENIDS = (process.env.ADMIN_OPENIDS || '').split(',').map(s => s.trim()).filter(Boolean);
 
-// 以北京时间（UTC+8）算 KEEP_MONTHS 个月前的月份，返回 'YYYY-MM'
-function cutoffYearMonth(now = Date.now()) {
+// 以北京时间（UTC+8）算 keepMonths 个月前的月份，返回 'YYYY-MM'
+function cutoffYearMonth(keepMonths, now = Date.now()) {
   const bj = new Date(now + 8 * 60 * 60 * 1000);
-  const d = new Date(Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth() - KEEP_MONTHS, 1));
+  const d = new Date(Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth() - keepMonths, 1));
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
 exports.main = async (event = {}) => {
   const started = Date.now();
 
+  const keepMonths = await getConfig(db, 'keepMonths');
   const isTimer = event.Type === 'Timer' || event.TriggerName === 'monthlyCleanupTrigger';
   // dryRun 只读统计不删数据，免白名单，方便部署后直接验证
   if (!isTimer && !event.dryRun) {
@@ -37,8 +39,8 @@ exports.main = async (event = {}) => {
     }
   }
 
-  const cutoff = cutoffYearMonth();
-  console.log('[MONTHLY_CLEAN][INFO] start, cutoff <=', cutoff, 'dryRun:', !!event.dryRun);
+  const cutoff = cutoffYearMonth(keepMonths);
+  console.log('[MONTHLY_CLEAN][INFO] start, cutoff <=', cutoff, 'keepMonths:', keepMonths, 'dryRun:', !!event.dryRun);
 
   try {
     // 只下推单条件 yearMonth（避开多条件 where 丢条件的坑），status 内存过滤
@@ -79,7 +81,7 @@ exports.main = async (event = {}) => {
       if (batch.data.length === 0) break;
 
       // 转发群组素材豁免（status=3 是 qqbot 滴灌池，与 autoCleanup 同款豁免）
-      const targets = batch.data.filter(img => img.status !== 3);
+      const targets = batch.data.filter(img => img.status !== STATUS.FORWARD);
       skippedForward += batch.data.length - targets.length;
 
       // 整批都是上轮删失败残留时会原地打转，直接收工

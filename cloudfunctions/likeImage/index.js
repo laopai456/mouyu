@@ -2,6 +2,8 @@ const cloud = require('wx-server-sdk');
 
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
+const { getConfig } = require('./lib/config.js');
+
 const db = cloud.database();
 
 exports.main = async (event, context) => {
@@ -9,12 +11,13 @@ exports.main = async (event, context) => {
     const { imageId } = event;
     const { OPENID } = cloud.getWXContext();
     const today = new Date().toISOString().split('T')[0];
+    const dailyLimit = await getConfig(db, 'dailyLikeLimit');
 
     const logRes = await db.collection('like_logs')
       .where({ openid: OPENID, date: today })
       .count();
 
-    if (logRes.total >= 3) {
+    if (logRes.total >= dailyLimit) {
       return { success: false, msg: '今天送花次数用完了' };
     }
 

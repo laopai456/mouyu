@@ -2,6 +2,8 @@ const cloud = require('wx-server-sdk');
 
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 
+const { getConfig } = require('./lib/config.js');
+
 const db = cloud.database();
 
 exports.main = async (event, context) => {
@@ -10,12 +12,16 @@ exports.main = async (event, context) => {
     const { OPENID } = cloud.getWXContext();
     const openid = OPENID;
     const today = new Date().toISOString().split('T')[0];
+    const [dailyLimit, laughPenalty] = await Promise.all([
+      getConfig(db, 'dailyDislikeLimit'),
+      getConfig(db, 'dislikeLaughPenalty'),
+    ]);
 
     const logRes = await db.collection('dislike_logs')
       .where({ openid, date: today })
       .count();
 
-    if (logRes.total >= 3) {
+    if (logRes.total >= dailyLimit) {
       return { success: false, msg: '今天踩的次数用完了' };
     }
 
@@ -34,7 +40,7 @@ exports.main = async (event, context) => {
     await db.collection('images').doc(imageId).update({
       data: {
         dislikeCount: db.command.inc(1),
-        laughCount: db.command.inc(-0.5)
+        laughCount: db.command.inc(-laughPenalty)
       }
     });
 
