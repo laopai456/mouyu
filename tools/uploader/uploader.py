@@ -6,8 +6,10 @@ import shutil
 import hashlib
 import logging
 import io
+import re
 import warnings
 from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 from pathlib import Path
 
 # requests 启动时自检依赖版本（urllib3/chardet）发的提示性告警，不影响功能；
@@ -28,6 +30,14 @@ from tencentcloud.scf.v20180416 import scf_client, models
 PHASH_THRESHOLD = 8
 PHASH_WINDOW_HOURS = 72  # 比 downloader 的 48h 稍宽：进库前最后一道门，覆盖跨来源流行期
 PHASH_CACHE_FILE = Path(__file__).parent / 'cache' / 'phash_cache.json'
+
+# ── OCR 文案门（2026-11-18）：pHash 只看画面，同一个梗换底图它看不见。
+# RapidOCR 提取图上文字 → 归一化取前 N 字为指纹 → 与近 7 天上传的文案比对；
+# 前缀一致且全文相似度达标才判重复（连载同前缀不同正文不误伤）。
+TEXT_WINDOW_HOURS = 168
+TEXT_FINGERPRINT_LEN = 16
+TEXT_SIMILARITY_MIN = 0.6
+TEXT_CACHE_FILE = Path(__file__).parent / 'cache' / 'text_cache.json'
 # 隔离区必须在全部 watch_folders 之外：uploader os.walk 递归扫描，放里面会被捞走重传
 UPLOAD_DUPLICATES_DIR = r"C:\Users\w\Downloads\upload_duplicates"
 
@@ -73,14 +83,79 @@ def _phash_of(file_path):
 
 
 def _phash_match(ph, phash_ints):
-    """线性扫描汉明距离 ≤ PHASH_THRESHOLD 的最近命中，返 (hash_hex, dist) 或 None。
+    """线性扫描全库最近邻，返 (hash_hex, dist, 是否≤PHASH_THRESHOLD) 或 None（库空）。
+    距离始终返回——放行时的最近距离进日志，供 dedup_audit 校准阈值。
     库容=72h 上传量（几百条），逐张比对成本可忽略。"""
     best = None
     for h, v in phash_ints:
         d = (ph ^ v).bit_count()
-        if d <= PHASH_THRESHOLD and (best is None or d < best[1]):
+        if best is None or d < best[1]:
             best = (h, d)
-    return best
+    if best is None:
+        return None
+    return best[0], best[1], best[1] <= PHASH_THRESHOLD
+
+
+def _normalize_text(s):
+    """归一化：去空白/标点（保留中英数字），lower——同梗不同排版归到同一指纹"""
+    return re.sub(r'[^\w]+', '', s).lower()
+
+
+def _load_text_cache():
+    """载入文案指纹库并按滚动窗口裁剪（同 _load_phash_cache 语义）。脏记录丢弃，损坏重建空库。"""
+    if not TEXT_CACHE_FILE.exists():
+        return {}
+    try:
+        with open(TEXT_CACHE_FILE, 'r', encoding='utf-8') as f:
+            raw = json.load(f)
+    except Exception:
+        print("[文本门] ⚠ 指纹缓存损坏，重建空库")
+        return {}
+    cutoff = datetime.now() - timedelta(hours=TEXT_WINDOW_HOURS)
+    cache = {}
+    for k, v in raw.items():
+        if not isinstance(v, dict) or not isinstance(v.get('time'), str):
+            continue
+        try:
+            if datetime.fromisoformat(v['time']) >= cutoff:
+                cache[k] = v
+        except ValueError:
+            continue
+    return cache
+
+
+def _save_text_cache(cache):
+    TEXT_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(TEXT_CACHE_FILE, 'w', encoding='utf-8') as f:
+        json.dump(cache, f, ensure_ascii=False)
+
+
+_ocr_engine = None  # 懒加载单例；False=不可用（rapidocr 未安装/初始化失败），只试一次
+
+
+def _get_ocr_engine():
+    global _ocr_engine
+    if _ocr_engine is None:
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            _ocr_engine = RapidOCR()
+        except Exception:
+            _ocr_engine = False
+    return _ocr_engine or None
+
+
+def _ocr_text(engine, file_path):
+    """提取图上文字 → (归一化全文, 前缀指纹)。无文字/识别失败返 None（调用方按跳过计）。"""
+    try:
+        result, _ = engine(str(file_path))
+    except Exception:
+        return None
+    if not result:
+        return None
+    text = _normalize_text(''.join(item[1] for item in result))
+    if len(text) < 4:
+        return None
+    return text, text[:TEXT_FINGERPRINT_LEN]
 
 
 class ImageUploader:
@@ -95,7 +170,13 @@ class ImageUploader:
         # pHash 指纹库：批起跑时窗口裁剪一次，批末统一落盘
         self.phash_cache = _load_phash_cache()
         self.phash_ints = [(h, int(h, 16)) for h in self.phash_cache]
+        # OCR 文案指纹库：同模式（起跑裁剪、批末落盘），key=md5
+        self.text_cache = _load_text_cache()
+        # 门观测计数：summary 后打一行观测（不进 GUI 正则），详情见 upload.log
+        self._phash_gate_hit = 0
         self._phash_gate_skipped = 0
+        self._text_gate_hit = 0
+        self._text_gate_skipped = 0
         self.setup_logging()
         self.setup_cos_client()
         
@@ -175,46 +256,106 @@ class ImageUploader:
     def save_phash_cache(self):
         _save_phash_cache(self.phash_cache)
 
+    def save_text_cache(self):
+        _save_text_cache(self.text_cache)
+
+    def _quarantine(self, file_path):
+        """隔离疑似重复图（pHash/文本门共用）：移入 UPLOAD_DUPLICATES_DIR。
+        失败（目标占用等）退而删除原图防每轮重扫；删不动返 'skipped'。"""
+        name = Path(file_path).name
+        try:
+            os.makedirs(UPLOAD_DUPLICATES_DIR, exist_ok=True)
+            shutil.move(file_path, os.path.join(UPLOAD_DUPLICATES_DIR, name))
+        except (OSError, shutil.Error) as e:
+            self.logger.error(f"隔离移动失败: {e}，尝试直接删除")
+            try:
+                os.remove(file_path)
+            except OSError as e2:
+                self.logger.error(f"删除也失败，本图跳过: {e2}")
+                return 'skipped'
+        return 'ok'
+
+    def _source_of(self, file_path):
+        """source=所在 watch 目录的 description，用于命中归因"""
+        for folder in self.config.get('watch_folders', []):
+            if folder.get('enabled') and str(file_path).startswith(folder.get('path', '')):
+                return folder.get('description', '')
+        return ''
+
     def phash_gate(self, file_path):
-        """近重复门：True=命中并已隔离/删除（调用方按 duplicate 处理）；False=放行。
-        fail-open：算不出指纹（imagehash 缺失/解码失败）时放行上传，绝不因门断粮。"""
+        """近重复门：True=命中并已隔离/删除（调用方按 duplicate 处理）；'skipped'=隔离失败；
+        False=放行。fail-open：算不出指纹（imagehash 缺失/解码失败）时放行上传，绝不因门断粮。"""
         ph = _phash_of(file_path)
         if ph is None:
             self._phash_gate_skipped += 1
             if self._phash_gate_skipped == 1:
                 self.logger.warning("pHash 指纹计算失败（imagehash 缺失或图片解码失败），同类图跳过比对直传")
             return False
-        hit = _phash_match(ph, self.phash_ints)
+        match = _phash_match(ph, self.phash_ints)
         name = Path(file_path).name
-        if hit:
-            h, d = hit
+        if match and match[2]:
+            h, d, _ = match
             src = self.phash_cache.get(h, {})
+            self._phash_gate_hit += 1
             self.logger.warning(
                 f"[pHash门] 近重复(距离{d}≤{PHASH_THRESHOLD})，隔离不上传: {name} "
                 f"← 库内 {src.get('source', '?')}/{src.get('file', '?')}"
             )
-            try:
-                os.makedirs(UPLOAD_DUPLICATES_DIR, exist_ok=True)
-                shutil.move(file_path, os.path.join(UPLOAD_DUPLICATES_DIR, name))
-            except (OSError, shutil.Error) as e:
-                # 隔离失败（目标占用等）：退而删除原图，防 watch 目录每轮重扫；删不动则跳过
-                self.logger.error(f"隔离移动失败: {e}，尝试直接删除")
-                try:
-                    os.remove(file_path)
-                except OSError as e2:
-                    self.logger.error(f"删除也失败，本图跳过: {e2}")
-                    return 'skipped'
+            if self._quarantine(file_path) == 'skipped':
+                return 'skipped'
             return True
-        # 新图：指纹入库（source=所在 watch 目录的 description，用于后续命中归因）
-        src_desc = ''
-        for folder in self.config.get('watch_folders', []):
-            if folder.get('enabled') and str(file_path).startswith(folder.get('path', '')):
-                src_desc = folder.get('description', '')
-                break
+        # 放行：最近距离进日志（dedup_audit 据此校准阈值——擦边对多了就该提阈值）
+        if match:
+            self.logger.info(f"[pHash门] 放行 {name}（最近距离{match[1]}>{PHASH_THRESHOLD}）")
+        else:
+            self.logger.info(f"[pHash门] 放行 {name}（指纹库空）")
+        # 新图：指纹入库
         self.phash_cache[f"{ph:016x}"] = {
-            'file': name, 'source': src_desc, 'time': datetime.now().isoformat()
+            'file': name, 'source': self._source_of(file_path), 'time': datetime.now().isoformat()
         }
         self.phash_ints.append((f"{ph:016x}", ph))
+        return False
+
+    def text_gate(self, file_path, md5):
+        """文案重复门：True=命中并已隔离；'skipped'=隔离失败；False=放行。
+        pHash 的盲区——同一个梗换底图，画面距离远但文案相同。
+        fail-open：rapidocr 缺失/识别失败/无有效文字一律放行，绝不因门断粮。"""
+        name = Path(file_path).name
+        engine = _get_ocr_engine()
+        if engine is None:
+            self._text_gate_skipped += 1
+            if self._text_gate_skipped == 1:
+                self.logger.warning("OCR 文案门不可用（rapidocr 未安装或初始化失败），文案查重跳过直传")
+            return False
+        ocr = _ocr_text(engine, file_path)
+        if ocr is None:
+            # 无文字纯图/识别失败——pHash 的管辖范围，静默放行（计数进观测行）
+            self._text_gate_skipped += 1
+            return False
+        text, prefix = ocr
+        best = None  # (ratio, entry)
+        for v in self.text_cache.values():
+            if not isinstance(v, dict) or v.get('prefix') != prefix:
+                continue
+            ratio = SequenceMatcher(None, text, v.get('text', '')).ratio()
+            if ratio >= TEXT_SIMILARITY_MIN and (best is None or ratio > best[0]):
+                best = (ratio, v)
+        if best:
+            ratio, src = best
+            self._text_gate_hit += 1
+            self.logger.warning(
+                f"[文本门] 文案重复(相似度{ratio:.0%})，隔离不上传: {name} "
+                f"← 库内 {src.get('source', '?')}/{src.get('file', '?')} 文案:「{text[:20]}」"
+            )
+            if self._quarantine(file_path) == 'skipped':
+                return 'skipped'
+            return True
+        # 放行：文案指纹入库（key=md5，与 md5 台账天然对齐；text 截 200 字控缓存体积）
+        self.text_cache[md5] = {
+            'prefix': prefix, 'text': text[:200], 'file': name,
+            'source': self._source_of(file_path), 'time': datetime.now().isoformat()
+        }
+        self.logger.info(f"[文本门] 放行 {name} 文案:「{text[:20]}」")
         return False
     
     def is_image(self, file_path):
@@ -323,8 +464,15 @@ class ImageUploader:
 
             # pHash 近重复门：md5 双重查重抓不住的重压缩/缩放同梗图在这里拦下。
             # 命中折进 duplicate 统计（summary 行格式不动，GUI 正则依赖它）。
-            if self.phash_gate(file_path):
-                return 'duplicate'
+            # 'skipped'=隔离失败（真值陷阱：不能像旧版那样直接 return 'duplicate'）
+            gate = self.phash_gate(file_path)
+            if gate:
+                return gate if gate == 'skipped' else 'duplicate'
+
+            # OCR 文案门：画面不同但文案相同的重复（pHash 盲区），命中同样折进 duplicate
+            gate = self.text_gate(file_path, md5)
+            if gate:
+                return gate if gate == 'skipped' else 'duplicate'
 
             file_ext = Path(file_path).suffix.lower()
             needs_compress = file_ext in ['.png', '.bmp', '.webp', '.tiff']
@@ -599,6 +747,10 @@ def main():
     print("="*50)
     print()
     event_handler.save_phash_cache()
+    event_handler.save_text_cache()
+    # 门观测行：不带 ✓ 前缀/summary 关键词，不进 GUI 正则（✓ 规则和 summary 规则都不匹配）
+    print(f"[去重门] pHash命中{event_handler._phash_gate_hit}/跳过{event_handler._phash_gate_skipped}, "
+          f"文案命中{event_handler._text_gate_hit}/跳过{event_handler._text_gate_skipped}, 明细见 upload.log")
 
 if __name__ == "__main__":
     main()

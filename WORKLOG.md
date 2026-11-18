@@ -2,6 +2,18 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-11-18 OCR 文案门 + pHash 观测审计——「同梗换底图」的重复终于有门管了
+
+- **需求**（用户）：内容重复仍高——pHash 只看画面，同文案换底图它看不见（用户提议「检测图片前10-20个字」）；且 pHash 判断是黑盒，「无法判断重复度判断是否准确」。方案 plan 已批：RapidOCR 引擎、文案窗口 7 天；遵守 11-12 拍板不碰方案 B/C。
+- **改动**（tools/uploader 三件）：
+  1. `uploader.py` 文本门（镜像 pHash 门模式，插在画面门后、压缩前）：RapidOCR 懒加载单例提文字 → 归一化（去空白标点 lower）→ 前 16 字为前缀指纹（key=md5，text 截 200 字）；命中判据 = 前缀相等 **且** difflib 全文相似度 ≥0.6（连载同前缀不同正文不误伤）→ 隔离区（与画面门同区）→ 折进「重复」桶（summary 格式逐字未动，GUI 正则依赖）；窗口 168h；fail-open 三态（依赖缺失 WARNING-once / 无文字静默 / 识别失败静默），绝不因门断粮。顺手修存量真值陷阱：phash_gate 返 'skipped' 时旧代码 `if gate: return 'duplicate'` 会把跳过误折成重复，现在两道门统一 `gate == 'skipped'` 分流。
+  2. 观测性：pHash 放行时 INFO 记最近距离（`_phash_match` 改为恒返最近邻+是否≤阈值）；文本门放行记文案前 20 字；summary 后新增 `[去重门] ...` 观测行（无 ✓ 前缀/不含 summary 关键词，GUI 正则验证不匹配）。
+  3. `dedup_audit.py`（新，命令行读缓存不重算指纹）：pHash 两两距离直方图（7-8 命中带 / 9-12 擦边带）+ 最相似 top 对、文案前缀碰撞对 + OCR 覆盖率、近 7 天门健康（命中/放行/fail-open 计数，跳过多=用错 python 预警）。
+- **requirements**：+`rapidocr-onnxruntime==1.4.4`（连带 onnxruntime 1.32.0 + opencv 5.1.0；装后验证 imagehash 仍正常，numpy 2.4.3 共存无损）。
+- **验证**：py_compile 过；离线冒烟 13/13（同文案异底图 dist=12 被文本门拦+隔离落位/无文字放行计 skip/连载相似度<0.6 放行/summary 格式守护/观测行不进 GUI 正则/两缓存落盘重载一致/fail-open 路径）；audit 工具 fixture 验证（修了 hamming 忘 bit_count、直方图条形无缩放两个 bug）；**真实缓存首跑**：1207 条指纹、擦边带 17 对（多对为同频道连续序号文件，疑似同图重压缩/系列，阈值 8 放行）、门健康显示 pHash 7 天隔离 338 次、fail-open 1 次（11-12 系统 python 补拉那次）。
+- **给用户的校准路径**：跑 `dedup_audit.py` 开图比对擦边带 17 对——确认真重复则把 `PHASH_THRESHOLD` 提到 10~12（一行常量）；文案门要等 GUI 下批跑积累 text_cache 后再看碰撞段。
+- **注意**：手动跑 uploader 必须用 .venv python（系统 python 缺 imagehash+rapidocr，两道门都 fail-open 静默放行——audit 第 4 段就是干这个预警的）。
+
 ## 2026-11-16（6）KISS 死重清理：setRole 别名/死指标/死分支/信用分字段，四处减法
 
 - **背景**：用户以 DRY/KISS 质询重构意义，达成共识：落地已修的（部署）、削掉死重、没场景不铺抽象。本条是「削死重」的落地。
