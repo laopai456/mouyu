@@ -2,6 +2,14 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-11-20 admin 令牌弹窗改按需——登录零打扰，严格模式才补填
+
+- **需求**（用户）：admin.html 每次登录都弹「Web 后台令牌」prompt，迁移模式下纯属骚扰，「不要弹了」。
+- **改动**（admin/admin.html）：① `ensureAdminToken()` 删登录时 prompt，改纯静默读 localStorage（两处无意义调用点一并删除）；② `callFunction` 包装器改 async——云端返回 `noPermission:true`（严格模式令牌缺失/错误，admin/index.js:34 的统一拒绝标记）时才 prompt 补填一次并自动重试，`tokenAsked` 内存标记防并发重复弹；迁移模式（未设 webAdminToken）全程无感。
+- **测试抓到真 bug**：首版 `Object.assign({adminToken:新值}, opts.data)` 会被重试时旧合并对象里的空令牌覆盖（source 覆盖 target），重试仍带空串——已修为 `assign({}, opts.data, {adminToken})` 令牌置末位必胜。
+- **验证**：从 admin.html 逐字抽出包装器代码在 node 沙箱跑 4 场景全过（迁移不弹/严格缺失弹1次补填重试成功/取消不重试/已存令牌静默）；整页 JS node --check 通过。IAB webview 禁 localhost localStorage 渲染不了本地页，浏览器级冒烟留给用户 F5 实测。
+- **注意**：验证时发现 9000 静态服务已被关掉（PID 17444 死），下次使用需在 admin/ 目录重起 `python -m http.server 9000`。
+
 ## 2026-11-18 OCR 文案门 + pHash 观测审计——「同梗换底图」的重复终于有门管了
 
 - **需求**（用户）：内容重复仍高——pHash 只看画面，同文案换底图它看不见（用户提议「检测图片前10-20个字」）；且 pHash 判断是黑盒，「无法判断重复度判断是否准确」。方案 plan 已批：RapidOCR 引擎、文案窗口 7 天；遵守 11-12 拍板不碰方案 B/C。

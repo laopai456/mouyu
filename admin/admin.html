@@ -677,13 +677,29 @@
         });
 
         // 1.5 注入共享令牌：P1 起云函数 web 通道走 adminToken 鉴权（openid 传参只作记录用身份串）
+        // 令牌缺失/错误且云端已设 webAdminToken（严格模式）时，才补问一次并重试；迁移模式全程无感
         const rawCallFunction = app.callFunction.bind(app);
-        app.callFunction = (opts) => {
-          opts.data = Object.assign(
-            { adminToken: window.localStorage.getItem('admin_token') || '' },
-            opts.data
+        let tokenAsked = false;
+        app.callFunction = async (opts) => {
+          // 令牌放 assign 末位：opts.data 复用时旧 adminToken 不能覆盖刚补填的新令牌
+          const inject = () => Object.assign(
+            {},
+            opts.data,
+            { adminToken: window.localStorage.getItem('admin_token') || '' }
           );
-          return rawCallFunction(opts);
+          opts.data = inject();
+          const res = await rawCallFunction(opts);
+          const r = res && res.result;
+          if (r && r.noPermission && !tokenAsked) {
+            tokenAsked = true;
+            const t = window.prompt('云端已启用令牌（webAdminToken，「系统配置」tab 设置），请输入:');
+            if (t && t.trim()) {
+              window.localStorage.setItem('admin_token', t.trim());
+              opts.data = inject();
+              return rawCallFunction(opts);
+            }
+          }
+          return res;
         };
 
         // 2. 获取 auth 模块并进行匿名登录
@@ -706,7 +722,6 @@
         const savedOpenid = window.localStorage.getItem('admin_openid');
         if (savedOpenid && DEVELOPER_OPENIDS.includes(savedOpenid)) {
           currentUser = { openid: savedOpenid };
-          ensureAdminToken();
           showMain();
         } else {
           showLogin();
@@ -767,20 +782,12 @@
 
       currentUser = { openid };
       window.localStorage.setItem('admin_openid', openid);
-      ensureAdminToken();
       showMain();
     }
 
-    // 共享令牌：可选项。云端系统配置里设了 webAdminToken 后再填这里（严格模式）；
-    // 未设置时可留空跳过（迁移模式走兼容通道），下次登录还会再问一次
+    // 共享令牌（可选项）：静默读取 localStorage，登录时绝不弹窗打扰；
+    // 严格模式（云端设了 webAdminToken）的补填改在 callFunction 包装器里按需触发
     function ensureAdminToken() {
-      let token = window.localStorage.getItem('admin_token');
-      if (!token) {
-        token = window.prompt('Web 后台令牌（「系统配置」tab 的 webAdminToken）——尚未设置可留空跳过:') || '';
-        if (token && token.trim()) {
-          window.localStorage.setItem('admin_token', token.trim());
-        }
-      }
       return window.localStorage.getItem('admin_token') || '';
     }
     
