@@ -2,6 +2,16 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-11-22 云端 pHash 近重复门——QQ 收图管道重复拦截补位
+
+- **需求**（用户）：审核面板 8 张待审 4 张明显重复。诊断实锤：全部 `uploaderOpenid=auto-uploaded`（QQ 收图 → autoUpload），该管道只有 md5 门（字节级）；pHash+OCR 门只在本地 tools/uploader（煎蛋/tdl 路径）。实测（全量下载两两比对）：截图重截图对 pHash dist=2、异图 ≥22——pHash 门若在云端必拦。
+- **实现**（cloudfunctions/autoUpload）：① 新增 `phash.js`——纯 JS pHash（jpeg-js 解码 → 灰度 → 32x32 Lanczos3 下采样（Pillow 下采样核拉伸语义）→ 非归一 2D DCT-II（scipy fftpack 语义）→ 8x8 低频 vs 中值 → 64bit hex），**与 Python imagehash 逐位对齐**（10 张实测：每张与 imagehash 仅差 0~3 位，两两距离矩阵一致）；② `index.js` addImage 在 md5 查重后落库前：cloud.downloadFile 取图 → 算 phash → 查近 7 天 `phash` 存在的记录（field 投影，limit 1000）→ 最小 hamming dist ≤8（`PHASH_THRESHOLD` 常量，与本地门同值）拒绝 `duplicate:true`，通过则 phash 随记录落库；GIF/坏图/下载失败 fail-open 放行不落 phash；③ 依赖 jpeg-js ^0.4.4（package.json + 本地 node_modules 已装，部署须含依赖或云端安装）。
+- **调试踩坑**：首版 hamming 用 `parseInt` 解析 16 位 hex——64bit 超 Number 安全整数（2^53）精度截断，距离全错（10 张全挤在 7-14）；换 BigInt 修复后与 Python 逐对一致（重复对 0、异图 22-42）。中值比较 >median 恒 32/64 是数学必然，不是 bug。
+- **门语义**：与本地门独立二层——云门比云库（QQ+本地全部入图），本地门比本地缓存；互不混读。存量图不回填 phash（对比范围=门上线后新入图），随月清理自然滚出。阈值/窗口是 index.js 常量，改后重传本函数即生效（KISS 不进 config 中心）。
+- **验证**：node --check 两文件通过；仿真门判定（库含 6e318b99，重截图版 904fc5c6 → dist=0 拦截；全新图 e48e93cc → dist=26 放行）。**已部署+E2E 通过**（见下）。
+- **部署（tools/deploy_function.py 新工具，SCF API 全自动）**：打包目录含 node_modules（20.5MB）→ **ZipFile base64 直传**（COS 中转通道被 CloudBase assume role 卡死：`get baseCodeCosInfo tmp token failed`）→ UpdateFunctionCode → 轮询 Active（~16s）→ **restore_config 恢复配置**。三坑实录：① `UpdateFunctionCode 会清空环境变量并重置 Timeout=3s/Memory=256`——首次部署后鉴权全拒（ADMIN_OPENIDS 丢失），脚本已固化部署后自动恢复 ENV_ID/ADMIN_OPENIDS/Timeout=30/Memory=512；② wx-server-sdk 服务端 `downloadFile({fileID})` 返回 `{statusCode:200, fileContent}`——`{fileList}` 是小程序端签名（报 parameter.fileID undefined），返回字段也不是 contents/status；③ 失败原因靠返回值 `phashDebug` 字段带出（云开发函数日志不在 SCF GetFunctionLogs 体系里）。
+- **E2E**（SCF Invoke 直调真实链路）：变体 A（PIL q88 重编码）→ 放行落库 phash=8b85d47a…；变体 B（q80+2px 裁切，md5 全新）→ `duplicate:true 近重复图已拦截（感知距离 0）`；md5 门、pHash 门均实测生效；测试记录/COS 全清理。
+
 ## 2026-11-20 admin 令牌弹窗改按需——登录零打扰，严格模式才补填
 
 - **需求**（用户）：admin.html 每次登录都弹「Web 后台令牌」prompt，迁移模式下纯属骚扰，「不要弹了」。
