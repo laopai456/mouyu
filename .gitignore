@@ -13,6 +13,11 @@ tools/jandan/cache/
 tools/jandan/logs/
 tools/jandan/config.json
 
+# 3DM 囧图抓取器运行时产物（同煎蛋：脚本本体入库，状态/日志/本地配置不入库）
+tools/3dm/cache/
+tools/3dm/logs/
+tools/3dm/config.json
+
 tools/telegram-parser/temp_tdata/
 tools/telegram-parser/__pycache__/
 tools/telegram-parser/**/__pycache__/

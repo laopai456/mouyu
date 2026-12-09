@@ -2,6 +2,39 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-12-09（3）3DM 抓取器改「只抓今天/昨天」+ 日志打印文章发布日期（仿煎蛋 2 天窗口）
+
+- **需求**（用户）：「打印文章日期，只要今天跟昨天的，跟煎蛋一样。」
+- **实测**：列表条目自带发布时间 `<span class="time"><i></i>2026-12-09 20:00:46</span>`（与文章页「时间：」一致），选篇不必进文章。轻松一刻约 20:00 发、工作日不定期（近期周二~周五）；周一「内涵囧图」、周五「福利囧图」（不抓）。
+- **改动**（只动 `tools/3dm/3dm_scraper.py`；GUI/exe 不用重打包，脚本走子进程源码）：
+  - 选篇 = 命中系列 + 发布日期在时间窗内 + 未抓完。时间窗 `backfill_days`（默认 2=昨天+今天，按北京时间比日期，同煎蛋）；列表翻到「本页最旧一篇早于窗口」即停（每页 20 篇 ≈ 1 个月，通常只翻 1 页）。
+  - 日志带日期：`3DM_LIST_OK … 窗口=12-08~12-09 待抓N篇(今天a篇 昨天b篇) 窗口内已完成c篇 窗口外d篇 非目标系列e篇 列表最新=<日期>「标题」`；`3DM_ARTICLE_START/DONE <id> <日期> …`；`3DM_NOTHING` 写明窗口与列表最新一篇；窗口外明细 `3DM_STALE_SKIP` 只进文件日志。
+  - **废弃 `floor_id`（历史截止线）与 `first_run_articles`/`--first-run-articles`**：时间窗已天然限定范围，首次运行也是今天+昨天全抓（取代上一条 3DM 记录里的「首跑只抓最新 1 篇」）；旧状态里的 floor_id 读到即丢。上限调为 图 300 / 篇 3（原 200 / 2）——两天窗口全量最多约 3 篇 240 张，对齐煎蛋的 300，免得一次点不完。
+  - 条目缺发布时间 → 不抓并 WARNING `3DM_LIST_DATE_MISS`（页面结构变了要被看见，而不是默默抓一堆旧文）。
+- **验证**：py_compile 过；离线断言 29/29（真实列表 HTML：20 篇全有日期且新→旧、空状态挑 8187+8185 且只翻 1 页、真实状态只剩 8185 且 floor_id 被丢、都完成 → NOTHING 文案、跨日/历史日窗口、缺日期告警、篇数上限、选篇不写状态）；联网 dry-run（临时缓存、0.2 倍速）：`待抓2篇(今天1篇 昨天1篇) 窗口外15篇`，两篇各 20 页 80 张候选共 160，网页 41 个（列表仅 1 页），未写状态。dry-run 追加进 `tools/3dm/logs/3dm.log` 的测试行已截掉，用户实跑记录与 `cache/state.json` 原样保留。
+- **注意**：更早的文章不回补——隔几天没点，中间几期就跳过了（与煎蛋同哲学）；想放宽改 `tools/3dm/config.json` 的 `backfill_days`。
+- **下一步**：用户下次点「3DM下载」会抓昨天的第 1819 期（80 张 ≈ 20 分钟），之后每次只补今天/昨天的新期。
+
+## 2026-12-09（2）qq_collector「云端拒绝-异常 msg=(空)」查因：autoUpload pHash 门对大图 OOM/超时（仅调查，未改代码）
+
+- **需求**（用户）：GUI 机器人日志里 `qq_collector [云端拒绝-异常] … msg=(空)` 成簇刷屏，查原因。
+- **结论**：不是鉴权/网络。`autoUpload` 的 pHash 近重复门把整图 `cloud.downloadFile` 进函数 + 纯 JS（jpeg-js）解码，而函数只有 512MB/30s：① ≥约 25MP 的 JPEG（实测 4500x6000 手机原图）解码时 `Task memory exceeded 512 MB`（statusCode 434，~9s）；② ≥约 20MB 的文件（实测 23.6MB GIF）光下载就超 30s → `Invoking task timed out after 30 seconds`（statusCode 433，内存才 97MB）。平台级崩溃的 RetMsg 是合法 JSON `{errorCode:-1, errorMessage, statusCode}`——**没有 success/msg 键**；qq_collector（qqbot `plugins/qq_collector.py:380-386`）只取 msg/message → `(空)` → 走「系统性拒绝」分支回拨水位 → 每 10 分钟重扫一轮、每轮重传 COS 再崩，5 轮后「放弃该时段的漏图」。
+- **复现手法**：拿 COS 孤儿对象按 qq_collector 同样的 ClientContext 直调 `autoUpload addImage`，读 `Invoke().Result.ErrMsg`（SCF `GetFunctionLogs` 对这些微信云函数查不到日志，TotalCount=0）。
+- **影响面**（12-08 14:49 起）：28 个文件全部不在库（12 个 JPG + 16 个 19~28MB GIF，均为用户 3873974653 在群 515872533/748214521 所发，`checkMd5` 逐个核对）；COS 孤儿 235 个对象 / 3.7GB（`memes/2026-12/`）；bot.log 230 条 WARNING。同期其余 289 张正常入库，30 条「近重复图已拦截」是正常业务拒绝。
+- **顺带**：① `cloudfunctions/autoUpload/phash.js`、`package.json`（jpeg-js 依赖）、`package-lock.json` **从未入库**（未跟踪），而 HEAD 的 `index.js` 依赖它们——干净检出后部署会崩；② 12-09 成功入库的 289 张里抽查 12 张仅 3 张仍在库（当时待审 13 张），非本故障所致，原因未查。
+- **状态**：**未修**，等用户定夺。建议：A 云端加「下载限时 ~8s + 解码前读 SOF 做像素上限（16MP）」，超限 fail-open 不落 pHash，再重部署；B qq_collector 加 `errorMessage` 兜底显示真实原因（uploader.py:636 同口径）；C 云端修好后拿 COS 现成对象补入库 + 清孤儿。
+- **诊断脚本**：全部临时（%TEMP%），已删；两个仓库代码零改动。
+
+## 2026-12-09 3DM「人在囧图」抓取器 + GUI「3DM下载」按钮（仿煎蛋）
+
+- **需求**（用户）：「像煎蛋一样增加一个按钮，3DM下载，去抓取梗图」，接口在 `Documents\GitHub\meme\CLI\captured_apis.json`，「有问题跟我确认」。**确认结论：抓包里没有内容接口**——17 条全是广告位计数（`fc.3dmgame.com/gimg|dimg`）、百度统计、`getuserlogin`，唯一的业务请求 `arclistpost` 只是批量查文章互动数且没抓到响应体。原因不是站点没做接口，而是 3DM 页面是服务端直出 HTML（浏览器不向服务器要数据，所以抓不到），改网页解析，用户已认可。系列范围用户拍板：轻松一刻 + 内涵囧图，排除周五福利囧图。
+- **站点结构（实测）**：内容在子频道 `/bagua_65_1/`「人在囧图」（`/bagua/` 首页是混合流，混 Cos/女星「福利图赏」，不能用）；主列表 `<div class="news_list">` 每页 20 篇，只有 3 个系列（3DM轻松一刻第N期 / 周一内涵囧图 / 周五福利囧图）；文章分页 `/bagua/{id}_N.html`，正文图在 `<div class="news_warp_center">`，每页 4 张，一期轻松一刻 20 页 80 张；末页分页器是 `<li class="next disabled">` 无 `<a>`；图片 CDN（img.3dmgame.com / pic.rmb.bdstatic.com，含 http 混源）无防盗链，无需登录/验证码。
+- **新增 `tools/3dm/3dm_scraper.py`**（仿煎蛋：同款拟人节奏/退避/图片熔断/控制台白名单，日志前缀 `3DM_`）：列表 → 选篇 → 顺 next 翻到底 → 下图。① 系列白名单 `series_keywords`（标题含子串即抓）；② 增量状态 `cache/state.json`：`floor_id` 历史截止线 + `done` 已抓完文章——首次运行只抓最新 `first_run_articles`(1) 篇，floor 落在该篇，**更早历史不回溯**，之后每轮只追新（新的在前，`max_articles_per_run`=2）；半途中断不记 done，下轮重扫、已有文件幂等跳过；③ 文件名 `3dm{文章id}_{页}_{序号}.ext`；④ 结构锚点找不到即报错收手（宁可不抓，不去侧栏推荐里乱抓），next 必须是本篇分页才跟；⑤ `--dry-run`、`--cache-dir`（测试重指 tmp，不碰真实水位）、`--max-pages-per-article`（设 5=每期只取前 20 张）。
+- **改动文件**：`tools/gui.py`（「😂 3DM下载」按钮 + 进度规则 `3DM_PROGRESS` + 置灰组/tooltip/已下载计数；**minsize 880→960**——多一个按钮后缩到原最小宽度，「待审核」数字贴住「TG下载」、「停止」被压窄 36px）；`admin/admin.html`（`getSourceGroup` 加 `3dm` 前缀规则 → 标「3DM{文章id}」，带前缀不靠位宽猜，避开煎蛋当年被当群号的坑）；`.gitignore`（tools/3dm 运行时产物）；`tools/uploader/config.json`（watch_folders + `Downloads\3dm`，本地不入库）；`dist/木偶鱼工具.exe` 重打包（PyInstaller 6.21.0，exe 当时未在运行）。
+- **验证**：py_compile 过；离线断言 47/47（探针 HTML 解析/白名单/floor 选篇语义/幂等/熔断/日志白名单——首版 3 个 FAIL 全是测试期望写错，非代码问题）；tmp 缓存 E2E 真跑：dry-run 候选 80 张、实跑 3 张 GIF 魔数正确、同缓存续跑已有 3 张幂等跳过再下 5 张；`getSourceGroup` node 新旧对比 10 形态仅 2 个 3dm 名字变化；GUI tkinter 冒烟 22/22（DPI 无感知=exe 实际运行态：默认 1040 按钮组间距 126px、最小 960 间距 46px）；新 exe 拆包核对含新代码 + PrintWindow 离屏截图确认按钮在位、启停正常无残留。
+- **注意**：① 一期 80 张 + 20 页 ≈ 100 请求，默认节奏约 20 分钟/期，首次点「3DM下载」约 20 分钟属正常（之后每天一期）；② **轻松一刻自身也混擦边图**（第 1819 期末图即内衣 Cos 照），系列白名单挡的是整个系列、挡不住单张，待审核是唯一闸口；③ bdstatic 的 GIF 可达 8MB+，uploader 只压 png/bmp/webp，GIF 原样上传（与煎蛋一致）；④ 未提交；真实状态目录 `tools/3dm/cache` 尚未生成，用户首次点击即首次运行。
+- **教训**：验证打包后的 exe 别用置顶 + ImageGrab 截图——抢不到前台焦点时抓到的是用户前台窗口；改用 `PrintWindow` 离屏抓窗口自身 + `SW_SHOWNOACTIVATE` 拉起不抢焦点，且关窗必须放 `finally`（首版脚本崩在关窗前，留了一个 exe 实例，已发 WM_CLOSE 优雅关闭）。
+
 ## 2026-12-08（3）空轮推进到期日（rvalue_daily 天天空转根因）+ 一次测试事故自愈（真实 progress 缓存被毁后从日志重建）
 
 - **需求**（用户点破）：「不是两小时内的跳过么？」——rvalue_daily 空导出后仍每轮 auto 被探测。根因：`filter_and_download` 两处空路径（纯空导出 :790 / 全被漫画过滤+黑名单剔光 :820）直接 return，不写 `next_pull`/`last_ok_ts` → 频道永远保持「到期」，2h 成功冷却（12-08（1）建立的 `SUCCESS_COOLDOWN_HOURS`）也吃不到，每轮白付一次握手+导出。

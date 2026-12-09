@@ -1,4 +1,4 @@
-"""GUI — TDL/煎蛋下载 + COS 上传 + QQ 机器人控制台（计数/高亮/进度条版）"""
+"""GUI — TDL/煎蛋/3DM 下载 + COS 上传 + QQ 机器人控制台（计数/高亮/进度条版）"""
 
 import tkinter as tk
 from tkinter import ttk, scrolledtext, filedialog
@@ -43,9 +43,11 @@ if not ICON_FILE.exists() and getattr(sys, 'frozen', False):
 
 DOWNLOAD_DIR = r"C:\Users\w\Downloads\tdl"
 JANDAN_DOWNLOAD_DIR = r"C:\Users\w\Downloads\jandan"
+THREEDM_DOWNLOAD_DIR = r"C:\Users\w\Downloads\3dm"
 DOWNLOADER_SCRIPT = BASE_DIR / "tools" / "tdl_downloader" / "tdl_downloader_v2.py"
 UPLOADER_SCRIPT = BASE_DIR / "tools" / "uploader" / "uploader.py"
 JANDAN_SCRIPT = BASE_DIR / "tools" / "jandan" / "jandan_scraper.py"
+THREEDM_SCRIPT = BASE_DIR / "tools" / "3dm" / "3dm_scraper.py"
 CLOUD_STATS_SCRIPT = BASE_DIR / "tools" / "cloud_stats.py"
 # cloud_stats.py 的结果标记行，GUI 只解析该行（stderr 可能混有 SDK 噪音）
 PENDING_JSON_MARK = "CLOUD_STATS_JSON "
@@ -76,11 +78,12 @@ LOG_TAG_PATTERNS = (
     ("tag_info", re.compile(r"\bINFO\b|\bdiag\b", re.I)),
 )
 
-# ── 子进程 stdout 进度行解析规则（对应 tdl/煎蛋/uploader 的既有输出格式）──
+# ── 子进程 stdout 进度行解析规则（对应 tdl/煎蛋/3DM/uploader 的既有输出格式）──
 PROGRESS_RULES = (
     (re.compile(r"已下载 (\d+) 张（预期 (\d+) 张"), "total"),        # tdl：总数已知
     (re.compile(r"第(\d+)张 done"), "count"),                        # tdl：频道逐张
     (re.compile(r"JANDAN_PROGRESS 本轮已下载(\d+)张"), "count"),      # 煎蛋：每10张
+    (re.compile(r"3DM_PROGRESS 本轮已下载(\d+)张"), "count"),         # 3DM：每10张
     (re.compile(r"共 (\d+) 张: 新增 (\d+), 重复 (\d+), 跳过 (\d+), 失败 (\d+)"), "upload_summary"),
     (re.compile(r"✓ \S"), "upload"),                                  # uploader：逐张成功
 )
@@ -161,9 +164,9 @@ class ToolTip:
 # ── 计数 ──
 
 def get_download_count() -> int:
-    # TG（tdl）和煎蛋两个下载文件夹都算上
+    # TG（tdl）、煎蛋、3DM 三个下载文件夹都算上
     total = 0
-    for d in (DOWNLOAD_DIR, JANDAN_DOWNLOAD_DIR):
+    for d in (DOWNLOAD_DIR, JANDAN_DOWNLOAD_DIR, THREEDM_DOWNLOAD_DIR):
         if not os.path.exists(d):
             continue
         total += sum(
@@ -195,9 +198,10 @@ class App:
             except Exception:
                 pass  # 图标加载失败不挡主流程（顶多退回默认图标）
         self.root.geometry("1040x660")
-        self.root.minsize(880, 540)
+        # 最小宽度须容得下顶行（计数标签 + 四个任务按钮 + 停止），否则「停止」被压窄、标签贴按钮
+        self.root.minsize(960, 540)
 
-        # 当前运行状态: None | "download" | "jandan" | "upload"
+        # 当前运行状态: None | "download" | "jandan" | "threedm" | "upload"
         self.current_action: str | None = None
         # 机器人按钮互斥（启/停/清理 同时只允许一个在跑）
         self._bot_busy = False
@@ -252,6 +256,9 @@ class App:
 
         self.jd_btn = ttk.Button(task_frame, text="🥚 煎蛋下载", command=lambda: self.toggle_action("jandan"), width=12)
         self.jd_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.threedm_btn = ttk.Button(task_frame, text="😂 3DM下载", command=lambda: self.toggle_action("threedm"), width=12)
+        self.threedm_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         self.ul_btn = ttk.Button(task_frame, text="⬆ 统一上传", command=lambda: self.toggle_action("upload"), width=12)
         self.ul_btn.pack(side=tk.LEFT, padx=(0, 10))
@@ -612,6 +619,7 @@ class App:
         tips = (
             (self.dl_btn, "TG下载：从 Telegram 频道批量拉取图片"),
             (self.jd_btn, "煎蛋下载：抓取煎蛋无聊图"),
+            (self.threedm_btn, "3DM下载：抓取 3DM「人在囧图」的轻松一刻/内涵囧图"),
             (self.ul_btn, "统一上传：把下载文件夹图片上传云端并写库"),
             (self.stop_btn, "停止当前下载/上传任务"),
             (self.clean_cache_cb, "下载前清空 tdl/煎蛋 的缓存与去重台账"),
@@ -838,19 +846,21 @@ class App:
     # ── 按钮切换 ──
 
     def toggle_action(self, action: str):
-        # 运行中三个任务按钮都已置灰，理论到不了这里；兜底忽略
+        # 运行中四个任务按钮都已置灰，理论到不了这里；兜底忽略
         if self.current_action is None:
             if action == "download":
                 self.start_download()
             elif action == "jandan":
                 self.start_jandan()
+            elif action == "threedm":
+                self.start_threedm()
             else:
                 self.start_upload()
 
     def _set_task_buttons(self, running: bool):
-        """任务运行中：三个任务按钮+复选框置灰，停止按钮红色高亮；空闲恢复。"""
+        """任务运行中：四个任务按钮+复选框置灰，停止按钮红色高亮；空闲恢复。"""
         state = tk.DISABLED if running else tk.NORMAL
-        for btn in (self.dl_btn, self.jd_btn, self.ul_btn):
+        for btn in (self.dl_btn, self.jd_btn, self.threedm_btn, self.ul_btn):
             btn.config(state=state)
         self.clean_cache_cb.config(state=state)
         self.stop_btn.config(state=tk.NORMAL if running else tk.DISABLED)
@@ -890,7 +900,7 @@ class App:
         self.log_write(f"{'=' * 50}\n{desc}\n{' '.join(cmd)}\n{'=' * 50}\n")
         self._raw_write(f"===== {desc}\n$ {' '.join(cmd)}\n")
 
-        # 运行中：三个任务按钮全置灰，独立「停止」接管（红色高亮）
+        # 运行中：四个任务按钮全置灰，独立「停止」接管（红色高亮）
         self.current_action = action
         self._set_task_buttons(running=True)
         self._progress_begin(f"{desc}启动…")
@@ -965,7 +975,7 @@ class App:
             self.progress_bar.stop()
             self.progress_bar.config(mode="determinate", maximum=max(total, 1), value=min(n, total))
             self.progress_label.config(text=f"已下载 {n} / {total} 张")
-        elif rule == "count":  # tdl/煎蛋：只知道当前张数
+        elif rule == "count":  # tdl/煎蛋/3DM：只知道当前张数
             self._progress_done_count = int(m.group(1))
             self.progress_label.config(text=f"已下载 {m.group(1)} 张…")
         elif rule == "upload_summary":  # uploader 汇总：共 X 张: 新增 a, 重复 b, 跳过 c, 失败 d
@@ -1040,6 +1050,13 @@ class App:
         # 不带 --console-info：GUI 只出阶段/每10张进度/告警，逐张明细在 tools/jandan/logs/jandan.log
         cmd = [str(VENV_PYTHON), str(JANDAN_SCRIPT)]
         self.run_subprocess(cmd, "煎蛋下载", "jandan")
+
+    # ── 3DM 下载 ──
+
+    def start_threedm(self):
+        # 不带 --console-info：GUI 只出阶段/每10张进度/告警，逐张明细在 tools/3dm/logs/3dm.log
+        cmd = [str(VENV_PYTHON), str(THREEDM_SCRIPT)]
+        self.run_subprocess(cmd, "3DM下载", "threedm")
 
     # ── 上传 ──
 

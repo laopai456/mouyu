@@ -966,6 +966,10 @@
       if (parts.length >= 4 && /^\d{10,13}$/.test(parts[0]) && /^\d{7,12}$/.test(parts[1])) {
         return SOURCE_GROUPS[parts[1]] || parts[1];
       }
+      // 3DM 囧图爬虫：{时间戳}_3dm{文章id}_{页码}_{序号}（第二段带 3dm 前缀，不靠位宽猜），标为「3DM{文章id}」
+      if (parts.length === 4 && /^\d{10,13}$/.test(parts[0]) && /^3dm\d{3,8}$/.test(parts[1])) {
+        return `3DM${parts[1].slice(3)}`;
+      }
       // 煎蛋爬虫：{时间戳}_{帖子id}_{序号}（第三段仅 1-3 位短序号），标为「煎蛋{帖子id}」
       if (parts.length === 3 && /^\d{10,13}$/.test(parts[0]) && /^\d{6,12}$/.test(parts[1]) && /^\d{1,3}$/.test(parts[2])) {
         return `煎蛋${parts[1]}`;
