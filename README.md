@@ -95,6 +95,7 @@ mouyu/
 | fileID | string | 云存储fileID |
 | url | string | 图片CDN地址 |
 | md5 | string | 图片MD5值（去重用） |
+| phash | string | 64bit感知哈希hex16（JPEG才落；云端近重复门：addImage 落库前与近7天库内比对，dist≤8拒收；GIF/坏图fail-open放行不落） |
 | uploaderOpenid | string | 上传者openid |
 | status | number | 0待审核/1已通过（2已拒绝已废弃：页面不再展示，拒绝=黑名单+删记录） |
 | dislikeCount | number | 被踩次数 |

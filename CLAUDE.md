@@ -22,6 +22,7 @@
 - **审核工作流**：每次人工审核落 `reviews` 集合（imageId/md5/action/reviewerOpenid/channel/reason/createTime），拒绝理由有落点，过审率指标数源。**拒绝双轴**：md5 黑名单（内容指纹轴，行为不变）+ users.rejectCount（人的信用轴，auto-uploader 不计）。写 reviews 用 .catch 吞错（集合未建时主流程不受影响）。
 - **图片状态机**：status ∈ {0:待审核, 1:已通过, 2:已拒绝(废弃), 3:转发群组}（代码用 `lib/constants.js` 的 STATUS 枚举）。getRandomImage 只返 status=1，时间窗口按 `reviewTime` 判断（首次访问可看全部，后续只看 imageWindowDays 配置天内）。**拒绝不留 status=2**（「拒绝」走 deleteImages `addToBlacklist`＝md5 黑名单＋删记录＋reviews 流水；存量 status=2 已清零）。
 - **哈哈权重**：`laughCount` 越高展示概率越大（权重 = laughCount + 1，上限 laughWeightCap 配置，默认 15）。
+- **近重复门（双层独立）**：① 云端层 autoUpload `addImage`（覆盖 QQ 收图管道）落库前对 JPEG 算 pHash（`phash.js` 复刻 imagehash 链路，64bit hex 存 images.phash）与近 7 天库内 phash 比对，dist≤8（常量在 index.js，改了重传本函数）判近重复拒收；GIF/坏图 fail-open 放行。② 本地层 tools/uploader（煎蛋/tdl 管道）自带 pHash+OCR 文案门比本地缓存。两层算法同语义但**互不混读对方哈希**（云端只比云库、本地只比本地缓存）。补算：门上线后入库的图才有 phash，存量图不回填、随月清理滚出。
 - **云数据库 where() 链式 bug**：多条件 where 可能丢条件 → 改用内存过滤（先 where status，再 filter reviewTime）。
 - **autoCleanup**：满 imageCapacity（默认 2000）张删 cleanupBatch（默认 200）张待审图（status=0，按 createTime 倒序；status=2 历史分支已删——该状态恒为空）。
 - **monthlyCleanup**：每月3号凌晨3点删「上上个月」及更早（`yearMonth <= 当前月-keepMonths` 累积式，默认保留 2 个月），**豁免 status=3 转发群组**（qqbot 滴灌池）；真删需鉴权（令牌或 developer，缺省拒绝 fail-safe），`dryRun` 只统计不删、免鉴权。
@@ -31,7 +32,7 @@
 - **代码包排除**：`tools/ docs/ admin/ .trae/ *.py *.md .venv/` 不进小程序包（~300KB）。
 
 ## 字段（关键集合）
-- images：`_id, fileID, status, dislikeCount, likeCount, laughCount, date(YYYY-MM-DD), yearMonth(YYYY-MM), createTime, reviewTime, md5, uploaderOpenid`
+- images：`_id, fileID, status, dislikeCount, likeCount, laughCount, date(YYYY-MM-DD), yearMonth(YYYY-MM), createTime, reviewTime, md5, uploaderOpenid, phash(64bit感知哈希hex16，JPEG才落，云端近重复门用)`
 - users（角色治理面）：`openid, role(developer|creator|user), rejectCount, remark, createTime, updatedAt`（信用分规则未做，等真实滥用场景）
 - reviews（审核流水）：`imageId, md5, uploaderOpenid, action(approve|reject|forward), reviewerOpenid, channel(web|miniprogram), reason, createTime`
 - config（参数 override，doc._id=键）：`value, updatedAt, updatedBy`
