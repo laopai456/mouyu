@@ -1,6 +1,7 @@
 import subprocess
 import json
 import os
+import atexit
 import hashlib
 import queue
 import random
@@ -66,12 +67,13 @@ DOWNLOAD_MAX_AGE_DAYS = 3
 DOWNLOAD_CAP_MIN = 50
 DOWNLOAD_CAP_PCT = 0.7
 
-# 网络退避重试（2026-11-12）：dl 非卡死的普通失败多为代理节点抖动（memory:
-# tdl retry limit=网络/代理问题，重跑无损），原地退避 60~150s 等它自愈再试；
-# 持续性断网则放弃本批——水位不推进、下轮自动重试，fail-safe 兜底不变。
-# 与坏文件剔除分离：卡死(.tmp)重试无意义（剔除逻辑兜底），网络抖动重试有意义。
-NETWORK_BACKOFF_ROUNDS = 1
-NETWORK_BACKOFF_SECONDS = (60, 150)
+# 频道冷却（2026-12-08 用户决策，替代原「网络退避原地重试」）：下载非卡死失败
+# （多为代理节点抖动，tdl retry limit=网络/代理问题，重跑无损）不再原地等 60~150s
+# 重试，直接跳过本频道并记 fail_until 冷却——冷却期内调度不再探测，到期自动恢复；
+# 成功路径记 last_ok_ts，2h 内哪怕调度到期也不再探测（防短时间内反复握手）。
+# 两者都只影响自动调度，--all-now 手动补拉不受限。水位不推进的 fail-safe 兜底不变。
+FAIL_COOLDOWN_HOURS = 2
+SUCCESS_COOLDOWN_HOURS = 2
 
 # 同一轮里相邻频道之间的随机间歇（秒）：5 个频道背靠背连跑是机器节拍，
 # 散布成几十分钟的零散活动更像真人。仅影响单轮总时长，不影响结果。
@@ -111,8 +113,11 @@ MAX_STUCK_COUNT = 2
 MAX_BAD_FILE_ROUNDS = 3
 # 下载停滞判定：目录有未完成 .tmp 且 N 秒无新文件落盘即记一次停滞。
 # tdl 停滞时进度条仍在刷新 stdout，会不断重置静默计时，毒文件（连接成功
-# 但 0 字节，常见于转发的他 DC 媒体）必须靠本判定兜底杀掉
-DOWNLOAD_STALL_TIMEOUT = 90
+# 但 0 字节，常见于转发的他 DC 媒体）必须靠本判定兜底杀掉。
+# 240s（2026-12-07）：跨 DC 媒体经代理每张要付 ~60-70s 建连税（探针实测
+# wtmsd 单图「~65s 握手 + 5.4s 下载」），90s 恰好踩在正常节奏上，每轮误报
+# 「文件停滞(1/2)」、进度看似卡死。240s 下毒文件 2 击 = 8 分钟识别，可接受。
+DOWNLOAD_STALL_TIMEOUT = 240
 # 坏文件列入黑名单阈值：累计 N 次下载失败，之后 export 直接跳过该文件
 BAD_FILE_BLACKLIST_THRESHOLD = 2
 # 文件数达到预期后，再等待多少秒让 tdl 自然退出，超时则强制终止
@@ -225,6 +230,79 @@ def _kill_tdl_processes() -> None:
         )
     except (subprocess.SubprocessError, OSError):
         pass
+
+
+# ── 单实例锁（2026-12-07）：双开互踩事故——启动清理会 taskkill 所有 tdl.exe、
+# 删掉对方 export json，每轮导出前还有 ~1 分钟 json 空窗，另一个实例的 tdl 恰好
+# 在窗口里启动就报 "cannot find the file specified"。这些失败全被「网络退避」
+# 误判成节点抖动（当天 GUI 定时轮 + 手动轮 + 后台轮 4 实例并存，互杀一整天）。
+# 锁 = cache/downloader.lock 写本进程 PID；对方还活着则本轮直接退出（不算失败），
+# PID 已死（崩溃残留）自动接管。只锁下载流程；--login 会杀 tdl 但属低频手动操作，不设锁。
+INSTANCE_LOCK_FILE = BASE_DIR / "cache" / "downloader.lock"
+
+
+def _pid_alive(pid: int) -> bool:
+    """Windows 进程存活检查。只看 OpenProcess 不够：被终止的进程对象在父进程
+    （GUI 持有子进程句柄）还握着句柄时会一直残留，OpenProcess 照样成功——
+    必须再用 GetExitCodeProcess 验退出码，只有 STILL_ACTIVE(259) 才是真活着
+    （2026-12-08 实锤：上午的下载轮被硬终止后，GUI 开着期间锁永远解不开）。"""
+    if pid <= 0:
+        return False
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel32.CloseHandle(handle)
+        if not ok:
+            return True  # 退出码查不到：宁可当活着，宁可不进也不误杀对方
+        return code.value == 0x103  # STILL_ACTIVE
+    except Exception:
+        return True  # 检查不了就当活着，宁可不进也不误杀对方
+    return False
+
+
+def _acquire_instance_lock() -> bool:
+    """抢锁成功 True（写本 PID + 注册退出清理）；已有活实例 False（调用方立即返回）。
+
+    2026-12-08 修竞态：原实现「exists→读 pid→覆写」在两实例同秒启动时都读到
+    无锁而双双通过（实录：venv/系统 python 两实例并存各跑一轮，同一批频道被
+    两边同时导出探测）。改为 O_EXCL 原子建锁：open('x') 失败=锁已存在，再按
+    pid 存活区分「活实例退出」与「崩溃残留接管」。
+    """
+    INSTANCE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(INSTANCE_LOCK_FILE, "x", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except FileExistsError:
+        try:
+            old_pid = int(INSTANCE_LOCK_FILE.read_text(encoding="utf-8").strip() or 0)
+        except (ValueError, OSError):
+            old_pid = 0
+        if _pid_alive(old_pid):
+            print(f"[实例锁] 另一下载实例正在运行（PID {old_pid}），本轮退出；"
+                  f"启动清理会杀它的 tdl、删它的导出文件，不能双开")
+            return False
+        print(f"[实例锁] 锁里的 PID {old_pid} 已不存在（上次崩溃残留），接管继续")
+        # 崩溃残留：删旧锁后原子重建；重建失败（同时刻另一接管者抢先）按活实例退出
+        try:
+            INSTANCE_LOCK_FILE.unlink()
+        except OSError:
+            return False
+        return _acquire_instance_lock()
+
+    def _release():
+        try:
+            if INSTANCE_LOCK_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                INSTANCE_LOCK_FILE.unlink()
+        except OSError:
+            pass  # 已被别的实例接管/删掉：不动
+
+    atexit.register(_release)
+    return True
 
 
 def run_cmd(cmd: list[str], desc: str = "", target_dir: Optional[str] = None,
@@ -709,7 +787,12 @@ def filter_and_download(
                 save_json_cache(PROGRESS_CACHE_FILE, progress_cache)
                 print(f"[时效门槛] 本批 {dropped_old} 张全部超龄，弃拉并推进水位至 {max_all_id}（不回溯）")
         else:
-            print("没有找到图片")
+            # 空导出（0 新消息）也算一次成功检查：不推 next_pull 的话频道永远保持
+            # 「到期」，每轮 auto 都白付一次握手+导出，2h 成功冷却也吃不到
+            # （2026-12-08 用户点破 rvalue_daily 天天空转）
+            mark_pulled(progress_cache, channel)
+            save_json_cache(PROGRESS_CACHE_FILE, progress_cache)
+            print("没有找到图片（记为已检查，下轮到期日已推进）")
         return
 
     sequential_files = _build_sequential_groups(file_list)
@@ -739,7 +822,10 @@ def filter_and_download(
             filtered = filtered[:cap]
 
     if not filtered:
-        print("没有找到图片")
+        # 全被连续漫画过滤/黑名单剔光：同空导出，记为已检查推进到期日
+        mark_pulled(progress_cache, channel)
+        save_json_cache(PROGRESS_CACHE_FILE, progress_cache)
+        print("没有找到图片（全被过滤/黑名单剔除，记为已检查，下轮到期日已推进）")
         return
 
     filtered_file = str(Path(export_file).with_suffix(".filtered.json"))
@@ -770,11 +856,8 @@ def filter_and_download(
     need_download_count = len(pending_filenames) - len(already_exist)
 
     dl_ok = False
-    # 网络退避计数（非卡死失败原地重试用）；坏文件剔除循环：tdl 卡在某文件
-    # 死重试时，识别遗留的 .tmp，把对应文件从列表剔除后重试，避免因单个坏
-    # 文件卡死整个频道。退避 continue 会占用一轮 bad_round 配额，极端情况
-    # （先退避又连续卡死）坏文件轮数少一轮，可接受。
-    net_retries = 0
+    # 坏文件剔除循环：tdl 卡在某文件死重试时，识别遗留的 .tmp，把对应文件从
+    # 列表剔除后重试，避免因单个坏文件卡死整个频道。
     for bad_round in range(MAX_BAD_FILE_ROUNDS):
         cmd = [TDL_PATH, "dl", "-f", filtered_file, "-d", download_dir,
                "--skip-same", "-t", str(DOWNLOAD_THREADS)] + _tdl_base_args()
@@ -788,16 +871,16 @@ def filter_and_download(
         if ok:
             break
         if not stuck:
-            # 非卡死的普通失败：多为代理节点抖动，退避后原地重试一次；
-            # 重试用尽才放弃本批（水位未推进，下轮自动重试）
-            if net_retries < NETWORK_BACKOFF_ROUNDS:
-                net_retries += 1
-                wait = random.randint(*NETWORK_BACKOFF_SECONDS)
-                print(f"[网络退避] 下载失败(非卡死)，疑似节点抖动，{wait}s 后原地重试 "
-                      f"({net_retries}/{NETWORK_BACKOFF_ROUNDS})")
-                time.sleep(wait)
-                continue
-            print("网络退避重试用尽，放弃本批（水位未推进，下轮自动重试）")
+            # 非卡死的普通失败：多为代理节点抖动（2026-12-08 用户决策：不再原地
+            # 等待重试——tdl 内部 5 连击 + 退避重试太磨人），立即跳过本频道转下一
+            # 个，记 fail_until 冷却防反复撞墙；水位未推进，冷却到期后自动重试，
+            # fail-safe 兜底不变。
+            print(f"[跳过] {channel} 下载失败（非卡死，疑似节点抖动），转下一频道，"
+                  f"{FAIL_COOLDOWN_HOURS} 小时内不再探测本频道")
+            progress_cache.setdefault(channel, {})["fail_until"] = (
+                datetime.now() + timedelta(hours=FAIL_COOLDOWN_HOURS)
+            ).isoformat()
+            save_json_cache(PROGRESS_CACHE_FILE, progress_cache)
             break
 
         # 卡死终止：扫描 .tmp 残留，剔除对应文件后进入下一轮
@@ -982,36 +1065,59 @@ def check_shared_key_clients(auto_close: bool = False) -> None:
             print("          建议：托盘退出后重跑；或下次直接用 --close-desktop 自动结束（不影响拉取）。")
 
 
-def due_channels(progress_cache: dict, force_all: bool = False) -> list[str]:
-    """防风控频次调度：筛出本轮该拉的频道。
+def due_channels(progress_cache: dict, force_all: bool = False) -> tuple[list[str], dict[str, str]]:
+    """防风控频次调度 + 冷却闸：筛出本轮该拉的频道。
 
-    progress_cache 每频道记 next_pull（ISO 日期）；无记录/解析失败视为到期，
-    新频道或脏数据不会饿死。force_all 忽略调度全部立即拉（--all-now）。
+    progress_cache 每频道记 next_pull（ISO 日期）/ last_ok_ts（成功时刻）/
+    fail_until（网络失败冷却截止）；无记录/解析失败视为到期，新频道或脏数据
+    不会饿死。force_all 忽略调度与冷却全部立即拉（--all-now）。
+    返回 (到期频道列表, {冷却跳过频道: 原因})。
     """
     if force_all:
-        return list(CHANNELS)
+        return list(CHANNELS), {}
     today = date.today()
+    now = datetime.now()
     due = []
+    cooled: dict[str, str] = {}
     for ch in CHANNELS:
-        np = progress_cache.get(ch, {}).get("next_pull")
+        info = progress_cache.get(ch, {})
+        np = info.get("next_pull")
         try:
             need = not np or today >= date.fromisoformat(np)
         except ValueError:
             need = True
-        if need:
-            due.append(ch)
-    return due
+        if not need:
+            continue
+        ok_ts = info.get("last_ok_ts")
+        try:
+            if ok_ts and time.time() - float(ok_ts) < SUCCESS_COOLDOWN_HOURS * 3600:
+                cooled[ch] = f"2h内已成功拉取（{SUCCESS_COOLDOWN_HOURS}h 冷却）"
+                continue
+        except (TypeError, ValueError):
+            pass  # 脏数据不拦截，按到期处理
+        fu = info.get("fail_until")
+        try:
+            mins = int((datetime.fromisoformat(fu) - now).total_seconds() // 60)
+        except (TypeError, ValueError):
+            pass  # 无记录/脏数据：按到期处理
+        else:
+            if mins > 0:
+                cooled[ch] = f"上轮网络失败冷却中，约 {mins} 分钟后恢复探测"
+                continue
+        due.append(ch)
+    return due, cooled
 
 
 def mark_pulled(progress_cache: dict, channel: str) -> None:
-    """拉取成功后写下轮到期日：量大频道次日，其余 1~2 天随机。"""
+    """拉取成功后记账：下轮到期日（量大频道次日，其余 1~2 天随机）+ 成功时刻
+    last_ok_ts（2h 成功冷却闸的输入）。"""
+    info = progress_cache.setdefault(channel, {})
     if channel in CHANNEL_PULL_DAILY:
         interval = 1
     else:
         interval = random.randint(*CHANNEL_PULL_RANDOM_DAYS)
-    progress_cache.setdefault(channel, {})["next_pull"] = (
-        date.today() + timedelta(days=interval)
-    ).isoformat()
+    info["next_pull"] = (date.today() + timedelta(days=interval)).isoformat()
+    info["last_ok_ts"] = time.time()
 
 
 def liveness_report(progress_cache: dict) -> list[str]:
@@ -1409,6 +1515,8 @@ def main() -> None:
         return
 
     # 默认：下载流程
+    if not _acquire_instance_lock():
+        return
     print("清理残留 tdl 进程...")
     _kill_tdl_processes()
 
@@ -1475,11 +1583,13 @@ def main() -> None:
     else:
         print("\n首次运行，无缓存，将开始全新下载。")
 
-    # 防风控频次调度：只拉到期频道，全部未到期则零 tdl 流量直接退出（省握手税）
-    due = due_channels(progress_cache, force_all=args.all_now)
-    skipped = [ch for ch in CHANNELS if ch not in due]
+    # 防风控频次调度 + 冷却闸：只拉到期且不在冷却的频道，全跳过则零 tdl 流量直接退出（省握手税）
+    due, cooled = due_channels(progress_cache, force_all=args.all_now)
+    skipped = [ch for ch in CHANNELS if ch not in due and ch not in cooled]
     if skipped:
         print(f"\n[调度] 本轮跳过(未到期): {', '.join(skipped)}")
+    for ch, why in cooled.items():
+        print(f"[调度] 本轮跳过(冷却): {ch}——{why}")
     if not due:
         print("[调度] 本轮无到期频道，直接退出（--all-now 可强制全拉）")
         return

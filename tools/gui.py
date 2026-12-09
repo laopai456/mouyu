@@ -59,7 +59,7 @@ QQBOT_LOG_DIR = QQBOT_DIR / "logs"
 QQBOT_BOT_LOG = QQBOT_LOG_DIR / "bot.log"
 QQBOT_STOP_FLAG = QQBOT_LOG_DIR / "STOPPED"
 QQBOT_SILENT_VBS = QQBOT_DIR / "silent_start_bot.vbs"
-QQBOT_STATUS_BAT = QQBOT_DIR / "机器人状态.bat"
+QQBOT_LOGIN_PS1 = QQBOT_DIR / "login_window.ps1"
 BOT_LOG_INIT_BYTES = 8000   # 打开窗口时回看 bot.log 的字节数
 BOT_LOG_MAX_LINES = 3000    # 机器人日志面板保留的行数上限
 BOT_PORT = 8080             # NoneBot 监听端口（bot 存活判定，与看门狗一致）
@@ -281,8 +281,8 @@ class App:
         self.bot_stop_btn = ttk.Button(bot_frame, text="⏹ 停止机器人", command=self.bot_stop, width=13)
         self.bot_stop_btn.pack(side=tk.LEFT, padx=(0, 12))
 
-        self.bot_panel_btn = ttk.Button(bot_frame, text="📊 打开面板", command=self.bot_panel, width=11)
-        self.bot_panel_btn.pack(side=tk.LEFT, padx=(0, 12))
+        self.bot_login_btn = ttk.Button(bot_frame, text="📱 扫码登录", command=self.bot_login, width=11)
+        self.bot_login_btn.pack(side=tk.LEFT, padx=(0, 12))
 
         self.copy_log_btn = ttk.Button(ctrl_frame, text="📋 复制日志", command=self.copy_log, width=11)
         self.copy_log_btn.pack(side=tk.RIGHT)
@@ -617,7 +617,7 @@ class App:
             (self.clean_cache_cb, "下载前清空 tdl/煎蛋 的缓存与去重台账"),
             (self.bot_start_btn, "启动机器人：经计划任务拉起 NapCat 与 bot 进程"),
             (self.bot_stop_btn, "停止机器人：只停 bot 进程，不动 NapCat/QQ"),
-            (self.bot_panel_btn, "打开机器人状态面板（独立窗口，每5秒刷新）"),
+            (self.bot_login_btn, "扫码登录：QQ 掉线/凭据失效时弹出二维码窗口，手机扫码确认后自动关闭；扫完点「启动机器人」恢复"),
             (self.copy_log_btn, "复制工具日志全文到剪贴板"),
             (self.admin_btn, "打开网页审核后台（本地服务，缺失时回退托管版）"),
             (self.pending_count_label, "云端待审核数量，点击立即刷新"),
@@ -670,15 +670,15 @@ class App:
     def bot_stop(self):
         self._bot_action(self._do_bot_stop)
 
-    def bot_panel(self):
-        self._bot_action(self._do_bot_panel)
+    def bot_login(self):
+        self._bot_action(self._do_bot_login)
 
     def _bot_action(self, fn):
         """机器人按钮公共壳：后台线程执行，期间三个按钮禁用。"""
         if self._bot_busy:
             return
         self._bot_busy = True
-        for btn in (self.bot_start_btn, self.bot_stop_btn, self.bot_panel_btn):
+        for btn in (self.bot_start_btn, self.bot_stop_btn, self.bot_login_btn):
             btn.config(state=tk.DISABLED)
 
         def worker():
@@ -693,7 +693,7 @@ class App:
 
     def _bot_buttons_idle(self):
         self._bot_busy = False
-        for btn in (self.bot_start_btn, self.bot_stop_btn, self.bot_panel_btn):
+        for btn in (self.bot_start_btn, self.bot_stop_btn, self.bot_login_btn):
             btn.config(state=tk.NORMAL)
         self._apply_bot_mutex()
 
@@ -734,19 +734,22 @@ class App:
         self.bot_log_write(f"已结束 {killed} 个机器人进程；NapCat/QQ 未动。\n")
         self._set_bot_state(False)
 
-    def _do_bot_panel(self):
-        """打开 qqbot 状态面板（独立控制台窗口，纯展示；关窗只收起展示，不影响机器人进程）。"""
-        self.bot_log_write("\n" + "─" * 46 + "\n📊 打开机器人状态面板……\n")
-        if not QQBOT_STATUS_BAT.exists():
-            self.bot_log_write(f"WARN 未找到 {QQBOT_STATUS_BAT}\n")
+    def _do_bot_login(self):
+        """弹出 qqbot 扫码登录窗口（独立 WinForms 进程，不阻塞本工具；成功后窗口自动关闭）。"""
+        self.bot_log_write("\n" + "─" * 46 + "\n📱 打开扫码登录窗口……\n")
+        if not QQBOT_LOGIN_PS1.exists():
+            self.bot_log_write(f"WARN 未找到 {QQBOT_LOGIN_PS1}\n")
             return
-        # CREATE_NEW_CONSOLE：给 bat 开一个真正可见的新控制台
-        # （hidden 父进程里用 start 弹窗不可见，必须直接给子进程新控制台）
+        # CREATE_NO_WINDOW + -WindowStyle Hidden：不出黑色控制台，直接出 WinForms 二维码窗口。
+        # -STA 是 WinForms 必需；窗口自身处理全部异常场景（NapCat 没起会提示等看门狗并自动重连），
+        # 登录成功绿字提示后自动关闭，本工具不等待、不查退出码。
         subprocess.Popen(
-            ["cmd", "/c", str(QQBOT_STATUS_BAT)],
-            cwd=str(QQBOT_DIR), creationflags=subprocess.CREATE_NEW_CONSOLE,
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA",
+             "-WindowStyle", "Hidden", "-File", str(QQBOT_LOGIN_PS1)],
+            cwd=str(QQBOT_DIR), creationflags=subprocess.CREATE_NO_WINDOW,
         )
-        self.bot_log_write("已在独立窗口打开（每 5 秒刷新）。关窗只是收起展示，机器人照常运行。\n")
+        self.bot_log_write("已弹出登录窗口：手机 QQ 扫码并确认后窗口自动关闭。\n"
+                           "扫完码点「🤖 启动机器人」恢复机器人（会自动清停止标志）。\n")
 
     # ── 进程探测/清理工具 ──
 

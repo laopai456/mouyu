@@ -2,6 +2,41 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-12-08（3）空轮推进到期日（rvalue_daily 天天空转根因）+ 一次测试事故自愈（真实 progress 缓存被毁后从日志重建）
+
+- **需求**（用户点破）：「不是两小时内的跳过么？」——rvalue_daily 空导出后仍每轮 auto 被探测。根因：`filter_and_download` 两处空路径（纯空导出 :790 / 全被漫画过滤+黑名单剔光 :820）直接 return，不写 `next_pull`/`last_ok_ts` → 频道永远保持「到期」，2h 成功冷却（12-08（1）建立的 `SUCCESS_COOLDOWN_HOURS`）也吃不到，每轮白付一次握手+导出。
+- **修复**：两处空路径都走 `mark_pulled`（推进 next_pull 1~2 天 + 写 last_ok_ts），打印「没有找到图片（记为已检查，下轮到期日已推进）」——grep 关键词不变。语义 = 空轮也是一次成功检查，与其他频道的「成功→次日」节奏一致。
+- **验证**：py_compile 过；离线 4 组断言（空导出推进/全黑名单剔光推进/调度器跳过推进频道且无记录频道仍到期防饿死/测试隔离不碰真实缓存）全过；真机 `--auto`：rvalue_daily 空轮被标记推进，**9 频道全部 next_pull=2026-12-09**，今日零浪费探测。
+- **测试事故（诚实账）**：首轮离线测试直接引用模块常量 `PROGRESS_CACHE_FILE`（真实路径），save+unlink 把 9 频道真实进度缓存覆盖后删除。git 未跟踪、无备份。**从本对话内抓取的两轮日志精确重建**（上午 GUI 链 5 频道 last_id/时间 + e2e4 的 jandan_pic=185532/fucku_idiot=28271/acgdaily=62147），重建后经 `due_channels` 校验=仅 rvalue_daily 到期，与预期全符。损失项：`last_img_ts`/`last_ok_ts` 不可精确重建，留空——停更体检对无记录频道不误报，下次有图拉取自动回填；2h 冷却下轮拉取后自然恢复。
+- **教训**：离线测试引用模块级缓存路径常量必须先重指 tmp（`v.PROGRESS_CACHE_FILE = tmp/...`），断言前先想清楚模块函数会写哪些真实路径。
+
+## 2026-12-08（2）实例锁判活加固：OpenProcess 成功≠进程活着（僵尸句柄把锁卡死一上午）
+
+- **现象**：上午 GUI 定时链（PID 908）跑完 5 频道（woshadiao/shadiao_refuse/xinjingdaily/xinjingdaily_reject/wtmsd，11:22 记完 wtmsd）后被硬终止、锁未清理；此后用户点下载 ×2 + 我的补跑 ×1 全被弹回「另一下载实例正在运行（PID 908）」。
+- **根因**：Windows 被终止的进程对象在父进程（GUI 持子进程句柄）未退时会残留，`OpenProcess` 对这种僵尸对象照样成功——`_pid_alive` 只看 OpenProcess 就把死实例当活实例，GUI 开着期间锁永远解不开（tasklist/Get-CimInstance 都查不到 908，OpenProcess 却成功，三重证据）。
+- **修复**（`_pid_alive`）：OpenProcess 成功后再 `GetExitCodeProcess`，==STILL_ACTIVE(0x103) 才算真活；退出码查不到宁可当活（不误杀）。实测僵尸 908→False、自身→True、0/-1→False。
+- **验证**：py_compile 过；带真实僵尸锁重跑 `--auto`——「锁里的 PID 908 已不存在（上次崩溃残留），接管继续」→ 补完剩余频道：jandan_pic/fucku_idiot 推进、rvalue_daily 真无新消息（获取 0 条，非失败）、acgdaily +18（25 中 7 张 md5 重复跳过），退出锁自动清，9 频道 next_pull=12-09。
+- **教训**：「锁卡死」排查入口=锁里 PID 是否真存在（tasklist）+ 父进程是否持句柄；判活必须过退出码。
+
+## 2026-12-08 GUI 扫码登录按钮（替换「打开面板」）+ tdl 下载器三修：网络失败即跳过+2h 双冷却+实例锁竞态
+
+- **需求**（用户）：① 「exe工具里加一个按钮」——扫码登录入口常驻化，移除「打开面板」；② 下载失败「出现这种直接跳过这个群」+「2小时内已经下载成功过的群自动直接跳过，不重复去探测」；③ jandan_pic「好像不更新了，我记得我已经退了？」——查证非死群（最后新图 12-07 15:05，未到 3 天停更线；公开频道退群后 tdl 仍可拉公开历史，故仍在探测，当天导出就成功了），用户拍板保留。
+- **改动①**（tools/gui.py）：「📊 打开面板」→「📱 扫码登录」（`bot_panel_btn`→`bot_login_btn`、`_do_bot_panel`→`_do_bot_login`、常量 `QQBOT_STATUS_BAT`→`QQBOT_LOGIN_PS1`），tooltip/_bot_action 置灰组同步。拉起改为 `powershell -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File qqbot\login_window.ps1` + CREATE_NO_WINDOW——不出黑控制台直接出 WinForms 二维码窗口（-STA 为 WinForms 必需）；不等待不查退出码，登录窗口自处理全部异常场景（NapCat 未起会提示等看门狗），成功绿字后自动关闭。面板入口未消失：qqbot 仓库 `机器人状态.bat` 仍在。
+- **改动②**（tools/tdl_downloader/tdl_downloader_v2.py）：网络失败不再原地退避重试（原路径=tdl 内部 5 连击+退避 94s+重试 1 次，太磨人）——非卡死失败立即跳过本频道转下一个，记 `fail_until=now+2h`；成功路径（`mark_pulled`）记 `last_ok_ts`；`due_channels` 加双冷却闸：2h 内成功过哪怕调度到期也不探测、失败冷却未到期不探测（无记录/脏数据放行，`--all-now` 手动补拉全绕过），返回值改 `(due, cooled)`，调度输出分「未到期/冷却」两行注明原因。`NETWORK_BACKOFF_*` 常量删除，代之 `FAIL/SUCCESS_COOLDOWN_HOURS=2`。水位不推进的 fail-safe 兜底不变。
+- **改动③**：实例锁竞态修复——原「exists→读 pid→覆写」同秒双开双双通过（实录：venv/系统 python 两实例并存各跑一轮，同批频道被两边同时导出探测），改 O_EXCL `open('x')` 原子建锁；失败方按 pid 存活区分「活实例退出 / 崩溃残留接管（unlink 后重建，重建失败按活实例退出）」。
+- **验证**：py_compile 过；冒烟 20/20——冷却闸 10 形态（成功冷却中/已过、失败冷却中/已过、未到期、脏数据放行、新频道、ok_ts 脏+fail_until 有效、ok_ts 压过已过期 fail_until、force_all 绕过）+ `mark_pulled` 记账（含「成功闸被 next_pull=明天遮蔽，须到期日拨回今天才接手」的兜底形态）+ 锁 6 断言（活锁秒拒、崩溃残留接管、双线程竞态恰一胜）；PyInstaller 6.21 按 spec 重打包 `dist\木偶鱼工具.exe` 成功（旧实例已关，直接覆盖）。
+- **生效**：GUI 改动随新 exe——重开工具即用；下载器改动下次 TG下载 启动生效（锁文件残留 PID 908 已死，新代码首跑走「崩溃残留接管」路径，可当实战验证）。
+- **注意**：网络失败即跳过+2h 冷却 = 节点抖动一次该频道 2h 不再试（时效换清净，用户拍板；不合意恢复原 NETWORK_BACKOFF 方案即可）。未提交。
+
+## 2026-12-07 tdl 下载器两修：停滞阈值 90→240s（跨 DC 建连税误判）+ 单实例锁（多实例互踩被误判成节点抖动）
+
+- **现象**（用户）：wtmsd 每轮都卡 `[文件停滞] 90秒无新文件…(1/2)`，进度每轮只前进 1~2 张；随后 GUI 轮又报「网络退避…节点抖动」「json 缺失」。
+- **根因 1（停滞误报）**：单图探针实测 wtmsd（跨 DC）每张「~65s 代理建连 + 5.4s 下载」，`.tmp` 建连期恒 0 字节——90s 判定恰好踩在正常节奏上。近 DC 频道（xinjingdaily/jandan_pic）无此税，一切正常。
+- **根因 2（互踩误判网络）**：当天 4 个 v2 实例并存（GUI 定时+手动+我调试用的后台 E2E）。v2 启动即 `taskkill /IM tdl.exe` + 删 export json（:1416/:1423），每轮导出前还有 ~1 分钟 filtered.json 空窗（:751）——互杀的失败全被「网络退避」分支（判据=非卡死失败）误报成节点抖动；`cannot find the file specified` 是铁证（网络问题删不了本地文件）。
+- **修复**（tools/tdl_downloader/tdl_downloader_v2.py）：① `DOWNLOAD_STALL_TIMEOUT` 90→240（毒文件 2 击识别 8 分钟，无人值守可接受；降速参数是防封号设计未动）；② 单实例锁 `cache/downloader.lock`（写 PID，`_pid_alive` 用 ctypes OpenProcess；活实例→打印 `[实例锁]` 秒退 exit 0 不算失败；死 PID 接管；atexit 按内容核对后清理）。只锁下载流程，--login 不设（低频手动）。
+- **验证**：py_compile 过；锁逻辑 6 断言 + 子进程级（活锁时 --auto 秒退、不碰 tdl）全过；单实例 E2E 真跑全绿——wtmsd 27 张（含一次 240s 真·慢文件 (1/2) 自愈）、fucku_idiot/rvalue_daily/acgdaily +1/+1/+27，9 频道全部记进度 next_pull=12-08，锁退出自动清。遗留：GUI 那轮旧代码（无锁）的 wtmsd tdl 被 E2E 启动清理杀了，属过渡期一次性；下轮起锁生效。
+- **注意**：`--auto` 全链路现在跑 wtmsd+小频道约 20 分钟（每张 ~75s 建连税是防封号代价）；GUI 定时链与手动重跑并存安全（后来者跳过）。
+
 ## 2026-11-24 uploader 适配云端 pHash 门拒绝——近重复被误当故障（重试 3 次 + 刷 ERROR + 留孤儿）
 
 - **现象**（用户贴日志「失败报错好多」）：一张图刷出 `云函数调用失败 ×3` + `数据库写入失败 ×1`，文件留在盘上、不记缓存。其余均为正常：`[pHash门] 近重复…隔离不上传` 是本地门 WARNING；tdl `retry limit` 是节点抖动，退避后自愈。
