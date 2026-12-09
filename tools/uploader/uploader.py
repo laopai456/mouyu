@@ -521,9 +521,15 @@ class ImageUploader:
                 return 'uploaded'
             else:
                 fail_msg = db_result.get('message', '未知错误')
-                if '已存在' in fail_msg or '永久拒绝' in fail_msg:
-                    # 服务端查重兜底（checkMd5 之后才被其他通道抢先入库的竞态）：同样删文件+记缓存，防止下轮重复撞
-                    self.logger.info(f"重复图片(服务端拒绝)，删除本地文件: {file_path}")
+                # 云端 pHash 门命中（多为 QQ 收图管道先入库的同图，本地指纹库看不到）
+                cloud_dup = bool(db_result.get('duplicate'))
+                if cloud_dup or '已存在' in fail_msg or '永久拒绝' in fail_msg:
+                    if cloud_dup:
+                        # 与本地门同语义：隔离可回捞，不直接删
+                        self.logger.warning(f"[pHash门] 云端近重复，隔离不上传: {Path(file_path).name}（{fail_msg}）")
+                    else:
+                        # 服务端查重兜底（checkMd5 之后才被其他通道抢先入库的竞态）：同样删文件+记缓存，防止下轮重复撞
+                        self.logger.info(f"重复图片(服务端拒绝)，删除本地文件: {file_path}")
                     # 服务端已确认无记录引用该内容，桶里刚传的那份是孤儿，同步清掉防堆积
                     try:
                         if self.cos_client and self.bucket:
@@ -536,10 +542,14 @@ class ImageUploader:
                         'file_path': file_path
                     }
                     self.save_md5_cache()
-                    try:
-                        os.remove(file_path)
-                    except Exception as e:
-                        self.logger.error(f"删除重复图片失败: {e}")
+                    if cloud_dup:
+                        # 隔离失败也无妨：md5 已入缓存，下轮不会重传
+                        self._quarantine(file_path)
+                    else:
+                        try:
+                            os.remove(file_path)
+                        except Exception as e:
+                            self.logger.error(f"删除重复图片失败: {e}")
                     return 'duplicate'
                 else:
                     self.logger.error(f"数据库写入失败: {fail_msg} - {file_path}")
@@ -627,6 +637,9 @@ class ImageUploader:
             if not msg:
                 # 平台层失败（未捕获异常/超时/OOM）没有 msg/message 字段，把原文打进日志便于定位
                 msg = f'未知错误 RetMsg={str(raw)[:300]}'
+            # 云端 pHash 门的结构化拒绝（duplicate:true）：业务性重复不是故障，不重试、不进 ERROR
+            if isinstance(ret_msg, dict) and ret_msg.get('duplicate'):
+                return {'success': False, 'duplicate': True, 'message': msg}
             result = {'success': False, 'message': msg}
             self.logger.error(f"云函数调用失败(第{attempt + 1}次): {msg}")
             if '已存在' in msg or '永久拒绝' in msg:

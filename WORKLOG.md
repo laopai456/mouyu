@@ -2,6 +2,15 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-11-24 uploader 适配云端 pHash 门拒绝——近重复被误当故障（重试 3 次 + 刷 ERROR + 留孤儿）
+
+- **现象**（用户贴日志「失败报错好多」）：一张图刷出 `云函数调用失败 ×3` + `数据库写入失败 ×1`，文件留在盘上、不记缓存。其余均为正常：`[pHash门] 近重复…隔离不上传` 是本地门 WARNING；tdl `retry limit` 是节点抖动，退避后自愈。
+- **根因**：11-22 云端 pHash 门的拒绝是 `{success:false, duplicate:true, msg:'近重复图已拦截…'}`，`uploader.py` 只认旧关键词「已存在/永久拒绝」→ `write_to_database` 当瞬时故障重试 3 次、`upload_image` 落 failed 分支。每重跑一轮：再传一份 COS → 被拒 → 多一个孤儿对象。当时 E2E 只走了 SCF 直调，没覆盖调用方对返回值的处理。
+- **为什么本地门没先拦**：库内那张（md5 e988848b…）不在本机 md5 缓存 = QQ 收图管道先入库，本地指纹库按设计看不到，云端门拦它是预期效果。
+- **改动**（tools/uploader/uploader.py，仅此一文件）：① `write_to_database` 识别结构化 `duplicate:true` → 立即返回不重试、不打 ERROR；② `upload_image` 新增 cloud_dup 分支并入服务端拒绝处理：清 COS 孤儿 + md5 记缓存，文件走 `_quarantine` 进隔离区（与本地门同语义可回捞；旧「已存在」分支仍是删文件），计「重复」桶（summary 格式未动）。日志 `[pHash门] 云端近重复，隔离不上传` WARNING，不命中 GUI 标红正则。
+- **验证**：py_compile 过；离线假客户端 22/22（云端近重复=1 次调用/零 ERROR/孤儿清/缓存落盘/进隔离区；下轮同图被本地缓存拦且不触云；瞬时故障仍重试；「已存在」行为不变；真故障仍 failed）。
+- **遗留**：13:11 那轮已留下 1 个 COS 孤儿对象（修复只管以后的），`Downloads\tdl\…184511_…545.jpg` 还在盘上，下轮跑自动隔离。未提交。
+
 ## 2026-11-22 云端 pHash 近重复门——QQ 收图管道重复拦截补位
 
 - **需求**（用户）：审核面板 8 张待审 4 张明显重复。诊断实锤：全部 `uploaderOpenid=auto-uploaded`（QQ 收图 → autoUpload），该管道只有 md5 门（字节级）；pHash+OCR 门只在本地 tools/uploader（煎蛋/tdl 路径）。实测（全量下载两两比对）：截图重截图对 pHash dist=2、异图 ≥22——pHash 门若在云端必拦。
