@@ -7,6 +7,7 @@ import hashlib
 import logging
 import io
 import re
+import zlib
 import warnings
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
@@ -37,6 +38,16 @@ PHASH_CACHE_FILE = Path(__file__).parent / 'cache' / 'phash_cache.json'
 TEXT_WINDOW_HOURS = 168
 TEXT_FINGERPRINT_LEN = 16
 TEXT_SIMILARITY_MIN = 0.6
+# 确认环节补充判据：最长公共连续块 ≥N 字也算重复。ratio() 是全长对称指标，
+# 「同核心文案 + 大量附加噪声」（裁切/长截图带 UI、作者名、简介）会把 ratio
+# 稀释到阈值下漏放——12-11 实锤：28 字标题逐字一致、ratio 仅 37% 被放行。
+# 18 > 煎蛋徽章水印「煎蛋社区活动社区共建者徽章专属徽…」(~17 字) 避开 boilerplate；
+# 仍要求归一化重合度 ≥0.5，连载同开头不同正文（重合度低）不误伤。
+TEXT_MIN_COMMON_CHARS = 18
+# LCB 判据的最低包含度：公共 shingle 按较短一侧归一（对称，与到达顺序无关）。
+# 0.5 挡住「连载同开头异正文」（共享段占双方全文比例低）；副作用是「短文案
+# 完整包含于长文案」会命中——这正是裁切重复的形状，属期望行为。
+TEXT_COMMON_OVERLAP_MIN = 0.5
 TEXT_CACHE_FILE = Path(__file__).parent / 'cache' / 'text_cache.json'
 # 隔离区必须在全部 watch_folders 之外：uploader os.walk 递归扫描，放里面会被捞走重传
 UPLOAD_DUPLICATES_DIR = r"C:\Users\w\Downloads\upload_duplicates"
@@ -99,6 +110,15 @@ def _phash_match(ph, phash_ints):
 def _normalize_text(s):
     """归一化：去空白/标点（保留中英数字），lower——同梗不同排版归到同一指纹"""
     return re.sub(r'[^\w]+', '', s).lower()
+
+
+def _shingle_hashes(text):
+    """文案 3-gram 稳定签名（字符级）：crc32 进程间一致（内建 hash 有随机种子不能落盘比对）。
+    截 200 字与缓存口径一致。返回 set；不足 3 字返回空集。"""
+    t = text[:200]
+    if len(t) < 3:
+        return set()
+    return {zlib.crc32(t[i:i + 3].encode('utf-8')) & 0xFFFFFFFF for i in range(len(t) - 2)}
 
 
 def _load_text_cache():
@@ -172,6 +192,10 @@ class ImageUploader:
         self.phash_ints = [(h, int(h, 16)) for h in self.phash_cache]
         # OCR 文案指纹库：同模式（起跑裁剪、批末落盘），key=md5
         self.text_cache = _load_text_cache()
+        # 文案 3-gram 倒排索引：批起跑时从缓存全文重建一次（2000 条 <0.5s），
+        # 批内新入账即插即比。2026-12-10 替换前缀精确匹配——前缀脆（OCR 一字之差/
+        # 排版变化就 miss，上线以来文案命中 0），召回由 difflib≥0.6 确认兜底
+        self._text_index, self._text_shingle_len = self._build_text_index()
         # 门观测计数：summary 后打一行观测（不进 GUI 正则），详情见 upload.log
         self._phash_gate_hit = 0
         self._phash_gate_skipped = 0
@@ -259,6 +283,21 @@ class ImageUploader:
     def save_text_cache(self):
         _save_text_cache(self.text_cache)
 
+    def _build_text_index(self):
+        """文案 3-gram 倒排索引：shingle_hash -> [md5...]；附带各条 shingle 数
+        （重合度按候选自身长度归一，长文案天然 shingle 多不能按绝对数选候选）。"""
+        index, lens = {}, {}
+        for key, v in self.text_cache.items():
+            if not isinstance(v, dict) or not v.get('text'):
+                continue
+            sh = _shingle_hashes(v['text'])
+            if not sh:
+                continue
+            lens[key] = len(sh)
+            for h in sh:
+                index.setdefault(h, []).append(key)
+        return index, lens
+
     def _quarantine(self, file_path):
         """隔离疑似重复图（pHash/文本门共用）：移入 UPLOAD_DUPLICATES_DIR。
         失败（目标占用等）退而删除原图防每轮重扫；删不动返 'skipped'。"""
@@ -333,18 +372,42 @@ class ImageUploader:
             self._text_gate_skipped += 1
             return False
         text, prefix = ocr
-        best = None  # (ratio, entry)
-        for v in self.text_cache.values():
-            if not isinstance(v, dict) or v.get('prefix') != prefix:
-                continue
-            ratio = SequenceMatcher(None, text, v.get('text', '')).ratio()
-            if ratio >= TEXT_SIMILARITY_MIN and (best is None or ratio > best[0]):
-                best = (ratio, v)
+        # 3-gram 倒排索引预筛：取归一化重合度最高的 top3 候选，difflib 确认
+        # （全文两两比对 1800+ 条要秒级/张，预筛后毫秒级；前缀精确匹配已废弃）
+        sh = _shingle_hashes(text)
+        best = None  # (ratio, lcb, entry)
+        if sh:
+            overlap = {}
+            for h in sh:
+                for key in self._text_index.get(h, ()):
+                    overlap[key] = overlap.get(key, 0) + 1
+            cands = sorted(
+                overlap,
+                key=lambda k: overlap[k] / max(1, self._text_shingle_len.get(k, 1)),
+                reverse=True,
+            )[:3]
+            for key in cands:
+                v = self.text_cache.get(key)
+                if not isinstance(v, dict) or not v.get('text'):
+                    continue
+                a = text[:200]
+                sm = SequenceMatcher(None, a, v['text'])
+                ratio = sm.ratio()
+                # 最长公共连续块：ratio 被「同文案+附加噪声」长度稀释时靠它兜底
+                lcb = sm.find_longest_match(0, len(a), 0, len(v['text'])).size
+                # 包含度按较短一侧归一：短裁切版先/后到都能命中，与到达顺序无关
+                overlap_norm = overlap[key] / max(1, min(len(sh), self._text_shingle_len.get(key, 1)))
+                hit = ratio >= TEXT_SIMILARITY_MIN or (
+                    lcb >= TEXT_MIN_COMMON_CHARS
+                    and overlap_norm >= TEXT_COMMON_OVERLAP_MIN
+                )
+                if hit and (best is None or ratio > best[0]):
+                    best = (ratio, lcb, v)
         if best:
-            ratio, src = best
+            ratio, lcb, src = best
             self._text_gate_hit += 1
             self.logger.warning(
-                f"[文本门] 文案重复(相似度{ratio:.0%})，隔离不上传: {name} "
+                f"[文本门] 文案重复(相似度{ratio:.0%}|公共块{lcb}字)，隔离不上传: {name} "
                 f"← 库内 {src.get('source', '?')}/{src.get('file', '?')} 文案:「{text[:20]}」"
             )
             if self._quarantine(file_path) == 'skipped':
@@ -355,6 +418,12 @@ class ImageUploader:
             'prefix': prefix, 'text': text[:200], 'file': name,
             'source': self._source_of(file_path), 'time': datetime.now().isoformat()
         }
+        # 即插即比：新文案的 shingle 立即进倒排索引（下张图就能比到）
+        sh_new = _shingle_hashes(text)
+        if sh_new:
+            self._text_shingle_len[md5] = len(sh_new)
+            for h in sh_new:
+                self._text_index.setdefault(h, []).append(md5)
         self.logger.info(f"[文本门] 放行 {name} 文案:「{text[:20]}」")
         return False
     
