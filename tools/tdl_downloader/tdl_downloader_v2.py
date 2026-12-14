@@ -77,6 +77,8 @@ SUCCESS_COOLDOWN_HOURS = 2
 
 # 同一轮里相邻频道之间的随机间歇（秒）：5 个频道背靠背连跑是机器节拍，
 # 散布成几十分钟的零散活动更像真人。仅影响单轮总时长，不影响结果。
+# 间歇按「上一频道实耗」只补差额（2026-12-14）：失败路径 tdl 5 连击×60s 重连
+# + 整命令重试本身已耗数分钟，再睡满 gap 纯属白等（成功流量≈0，无风控预算可保）。
 CHANNEL_GAP_SECONDS = (90, 300)
 
 DOWNLOAD_DIR = r"C:\Users\w\Downloads\tdl"
@@ -118,6 +120,11 @@ MAX_BAD_FILE_ROUNDS = 3
 # wtmsd 单图「~65s 握手 + 5.4s 下载」），90s 恰好踩在正常节奏上，每轮误报
 # 「文件停滞(1/2)」、进度看似卡死。240s 下毒文件 2 击 = 8 分钟识别，可接受。
 DOWNLOAD_STALL_TIMEOUT = 240
+# 终极兜底（2026-12-10）：无新文件落盘超过 N 分钟无条件终止——tdl 卡在两文件
+# 之间时目录无 .tmp、进度条仍在刷新输出，「.tmp 停滞」与「stdout 静默/总超时」
+# 检测全盲（12-10 实测 xinjingdaily_reject 卡死半小时无人管）。正常最慢单文件
+# ~80s（跨 DC 70s 建连+传输），900s ≈ 12 倍余量；批量 skip-same 阶段也远短于此。
+DOWNLOAD_NO_NEW_FILE_TIMEOUT = 900
 # 坏文件列入黑名单阈值：累计 N 次下载失败，之后 export 直接跳过该文件
 BAD_FILE_BLACKLIST_THRESHOLD = 2
 # 文件数达到预期后，再等待多少秒让 tdl 自然退出，超时则强制终止
@@ -441,8 +448,19 @@ def run_cmd(cmd: list[str], desc: str = "", target_dir: Optional[str] = None,
             # 文件停滞检测（独立于 stdout 静默）：tdl 停滞时进度条仍在刷新输出，
             # 会不断重置 stdout 活跃计时。判据：有未完成 .tmp 且停滞超时无新文件落盘
             if enable_stuck_check and target_dir and finish_time is None:
+                stalled_for = time.time() - last_file_count_time
+                # 终极兜底：不管有没有 .tmp、stdout 是否在动——无新文件超过
+                # DOWNLOAD_NO_NEW_FILE_TIMEOUT 即判死。覆盖「卡在两文件之间无 .tmp
+                # + 进度条活跃」的盲区（前两道检测对这种状态全部失效）
+                if stalled_for > DOWNLOAD_NO_NEW_FILE_TIMEOUT:
+                    print(f"\n[下载停滞] {DOWNLOAD_NO_NEW_FILE_TIMEOUT}秒无新文件落盘，强制终止重试...")
+                    process.terminate()
+                    process.wait(5)
+                    should_break = True
+                    stuck_terminated = True
+                    break
                 has_tmp = any(f.endswith(".tmp") for f in os.listdir(target_dir))
-                if has_tmp and time.time() - last_file_count_time > DOWNLOAD_STALL_TIMEOUT:
+                if has_tmp and stalled_for > DOWNLOAD_STALL_TIMEOUT:
                     file_stuck_count += 1
                     print(f"\n[文件停滞] {DOWNLOAD_STALL_TIMEOUT}秒无新文件完成且存在 .tmp，疑似坏文件 ({file_stuck_count}/{MAX_STUCK_COUNT})...")
                     last_file_count_time = time.time()
@@ -453,8 +471,10 @@ def run_cmd(cmd: list[str], desc: str = "", target_dir: Optional[str] = None,
                         should_break = True
                         stuck_terminated = True
                         break
-                else:
-                    file_stuck_count = 0
+                    # 两次判定之间（stalled_for < TIMEOUT）不清计数——旧代码在 else
+                    # 里无条件清零，240s 间隔被 239 次循环洗掉，2 击永远凑不齐（12-10 仿真揪出）
+                elif not has_tmp:
+                    file_stuck_count = 0  # .tmp 没了（完成或被清理）：重新观察
 
         thread.join(5)
 
@@ -765,6 +785,10 @@ def filter_and_download(
     if dropped_old:
         print(f"[时效门槛] 弃拉超龄旧图 {dropped_old} 张（>{DOWNLOAD_MAX_AGE_DAYS} 天），只下最近 {DOWNLOAD_MAX_AGE_DAYS} 天")
     file_list = fresh_list
+    # 统一升序（老→新）：tdl export 的消息序不保证，而「单轮截断保住最老的 N 张、
+    # 水位=已处理段 max，余量下轮继续」的语义依赖升序——降序时截断留下的是最新段、
+    # 水位越过最老段=静默丢图（12-10 修复）
+    file_list.sort(key=lambda m: m.get("id", 0) if isinstance(m.get("id", int), int) else 0)
 
     if not file_list:
         if dropped_old:
@@ -811,22 +835,50 @@ def filter_and_download(
     if len(filtered) < before_black:
         print(f"黑名单剔除坏文件 {before_black - len(filtered)} 张（失败≥{BAD_FILE_BLACKLIST_THRESHOLD}次，永久跳过）")
 
-    # 单频道单轮截断（百分比系数）：仅增量模式生效——全量兜底的 limit=200
-    # 本身就是兜底上限，再截会静默丢老图（2026-11-06 新频道首拉事故根因）。
-    # 公式 min(积压, max(50, 积压×40%))：200→80/轮 3 轮完，500→200/轮，
-    # 日常 5~30 条一轮全拉。余量保持在水位之下，下轮增量自然续上。
-    if apply_pct_cap and len(filtered) > DOWNLOAD_CAP_MIN:
-        cap = max(DOWNLOAD_CAP_MIN, round(len(filtered) * DOWNLOAD_CAP_PCT + 0.5))
-        if len(filtered) > cap:
-            print(f"单轮截断: {len(filtered)} → {cap} 张（{int(DOWNLOAD_CAP_PCT*100)}%系数，余量下轮继续）")
-            filtered = filtered[:cap]
-
     if not filtered:
         # 全被连续漫画过滤/黑名单剔光：同空导出，记为已检查推进到期日
         mark_pulled(progress_cache, channel)
         save_json_cache(PROGRESS_CACHE_FILE, progress_cache)
         print("没有找到图片（全被过滤/黑名单剔除，记为已检查，下轮到期日已推进）")
         return
+
+    # md5 已记录的文件（此前批次已下载入账，多半已上传并被清理；含主频道重复转发）
+    # 不再重下：reject 类镜像频道大量内容与主频道同 md5，不排除会反复「下载→去重删除」
+    md5_known_basenames = {
+        _strip_tdl_name_prefix(v.get("filename", ""))
+        for v in md5_cache.values() if isinstance(v, dict) and v.get("filename")
+    }
+    known_pending = [m for m in filtered if m.get("file") in md5_known_basenames]
+    download_list = [m for m in filtered if m.get("file") not in md5_known_basenames]
+    if known_pending:
+        print(f"其中 {len(known_pending)} 张已有下载记录（此前批次已入账/已上传），跳过重下")
+    if not download_list:
+        # 本批全部已入账：水位越过整批（这些消息都已处理完），下轮增量从新内容开始
+        max_id = max((m.get("id", 0) for m in filtered if isinstance(m.get("id", int), int)), default=0)
+        if max_id > 0:
+            prev_ts = float(progress_cache.get(channel, {}).get("last_img_ts") or 0)
+            progress_cache[channel] = {
+                "last_id": max_id,
+                "last_time": datetime.now().isoformat(),
+                "last_img_ts": max(max_img_ts, prev_ts),
+            }
+            mark_pulled(progress_cache, channel)
+            save_json_cache(PROGRESS_CACHE_FILE, progress_cache)
+            print(f"已记录进度: 频道 {channel} 最后消息ID: {max_id}（全部已有下载记录，无需重下）")
+        return
+
+    # 单轮截断（百分比系数）：仅增量模式生效——全量兜底的 limit=200
+    # 本身就是兜底上限，再截会静默丢老图（2026-11-06 新频道首拉事故根因）。
+    # 公式 min(积压, max(50, 积压×40%))：200→80/轮 3 轮完，500→200/轮，
+    # 日常 5~30 条一轮全拉。余量保持在水位之下，下轮增量自然续上。
+    # 截断对象=真实待下载列表（升序=先下最老的），已知重复不占额度。
+    if apply_pct_cap and len(download_list) > DOWNLOAD_CAP_MIN:
+        cap = max(DOWNLOAD_CAP_MIN, round(len(download_list) * DOWNLOAD_CAP_PCT + 0.5))
+        if len(download_list) > cap:
+            print(f"单轮截断: {len(download_list)} → {cap} 张（{int(DOWNLOAD_CAP_PCT*100)}%系数，余量下轮继续）")
+            download_list = download_list[:cap]
+
+    filtered = download_list  # 后续坏文件剔除/落盘/水位均以本轮实际下载范围为准
 
     filtered_file = str(Path(export_file).with_suffix(".filtered.json"))
     if os.path.exists(filtered_file):
@@ -887,8 +939,13 @@ def filter_and_download(
         bad_files = {f[:-4] for f in os.listdir(download_dir)
                      if f.endswith(".tmp")} if os.path.isdir(download_dir) else set()
         if not bad_files:
-            print("卡死但未发现 .tmp 残留，无法定位坏文件，放弃")
-            break
+            # 无 .tmp 的卡死（卡在两文件之间）：定位不到具体坏文件，但已落盘的
+            # 文件都在（skip-same 会跳过），换一个新 tdl 会话原地重试往往能继续推进
+            # ——拒收频道 12-10 连续两次卡死都发生在不同位置，属瞬断而非单文件毒
+            print(f"卡死但未发现 .tmp 残留（无法定位坏文件），60s 后原地重试剩余列表 "
+                  f"({bad_round + 1}/{MAX_BAD_FILE_ROUNDS})...")
+            time.sleep(60)
+            continue
         print(f"⚠ 检测到坏文件 {len(bad_files)} 个，从列表剔除后重试: {sorted(bad_files)}")
         # 记录坏文件失败次数，达到阈值进黑名单，后续运行 export 后直接跳过
         now_iso = datetime.now().isoformat()
@@ -1598,11 +1655,18 @@ def main() -> None:
     check_shared_key_clients(auto_close=args.close_desktop)
 
     login_diag: Optional[str] = None  # export 失败时的登录/网络诊断结果缓存（"ok"/"not_authorized"/"failed"）
+    prev_channel_started: Optional[float] = None  # 上一频道开工时刻：间歇只补差额，失败长耗时不再白等
     for idx, channel in enumerate(due):
         if idx:
             gap = random.randint(*CHANNEL_GAP_SECONDS)
-            print(f"\n[节奏] 频道间歇 {gap}s（打散机器节拍）...")
-            time.sleep(gap)
+            elapsed = int(time.time() - (prev_channel_started or time.time()))
+            remaining = max(0, gap - elapsed)
+            if remaining:
+                print(f"\n[节奏] 频道间歇 {remaining}s（打散机器节拍；上一频道实耗 {elapsed}s，只补差额）...")
+                time.sleep(remaining)
+            else:
+                print(f"\n[节奏] 上一频道实耗 {elapsed}s 已超间歇目标 {gap}s，不再补睡")
+        prev_channel_started = time.time()
         limit = CHANNELS[channel]
         print(f"\n\n处理频道: {channel} (限制 {limit} 条)")
         export_file = os.path.join(DOWNLOAD_DIR, f"{channel}_export.json")
