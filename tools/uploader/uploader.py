@@ -755,6 +755,67 @@ class ImageUploader:
             self.logger.warning(f"服务端查重异常，按正常流程继续: {str(e)}")
             return {'duplicate': False, 'blacklisted': False}
 
+# ── 单实例锁（2026-12-15）：下载器频道间歇自动上传 + GUI 手动上传可能并发。
+# 双实例同扫同传时云端 md5 门能兜住重复入库，但本地 md5/phash/text 缓存各自
+# save 互相覆盖（后写赢），丢的条目下轮重传白耗配额。语义同下载器 downloader.lock：
+# O_EXCL 原子建锁 + PID 存活检查（STILL_ACTIVE），崩溃残留自动接管。
+UPLOADER_LOCK_FILE = Path(__file__).parent / 'cache' / 'uploader.lock'
+
+
+def _pid_alive(pid):
+    """Windows 进程存活检查：只 OpenProcess 不够（GUI 握着子进程句柄时进程对象
+    残留照样成功），必须 GetExitCodeProcess 验 STILL_ACTIVE(259/0x103)。
+    同 tdl_downloader_v2._pid_alive 实现。"""
+    if pid <= 0:
+        return False
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel32.CloseHandle(handle)
+        if not ok:
+            return True  # 退出码查不到：宁可当活着，宁可不进也不误杀对方
+        return code.value == 0x103
+    except Exception:
+        return True  # 检查不了就当活着，宁可不进也不误杀对方
+
+
+def acquire_upload_lock():
+    """抢锁成功 True（写本 PID）；已有活实例 False（调用方直接退出，不算失败）。"""
+    UPLOADER_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(UPLOADER_LOCK_FILE, 'x', encoding='utf-8') as f:
+            f.write(str(os.getpid()))
+    except FileExistsError:
+        try:
+            old_pid = int(UPLOADER_LOCK_FILE.read_text(encoding='utf-8').strip() or 0)
+        except (ValueError, OSError):
+            old_pid = 0
+        if _pid_alive(old_pid):
+            print(f"[上传锁] 另一上传实例正在运行（PID {old_pid}），本轮退出；下个间歇/下次手动再试")
+            return False
+        print(f"[上传锁] 锁里 PID {old_pid} 已不存在（上次崩溃残留），接管继续")
+        # 崩溃残留：删旧锁后原子重建；重建失败（同时刻另一接管者抢先）按活实例退出
+        try:
+            UPLOADER_LOCK_FILE.unlink()
+        except OSError:
+            return False
+        return acquire_upload_lock()
+    return True
+
+
+def release_upload_lock():
+    try:
+        if UPLOADER_LOCK_FILE.read_text(encoding='utf-8').strip() == str(os.getpid()):
+            UPLOADER_LOCK_FILE.unlink()
+    except OSError:
+        pass  # 已被别的实例接管/删掉：不动
+
+
 def main():
     config_file = Path(__file__).parent / 'config.json'
     
@@ -835,4 +896,8 @@ def main():
           f"文案命中{event_handler._text_gate_hit}/跳过{event_handler._text_gate_skipped}, 明细见 upload.log")
 
 if __name__ == "__main__":
-    main()
+    if acquire_upload_lock():
+        try:
+            main()
+        finally:
+            release_upload_lock()

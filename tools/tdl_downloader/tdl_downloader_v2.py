@@ -81,6 +81,15 @@ SUCCESS_COOLDOWN_HOURS = 2
 # + 整命令重试本身已耗数分钟，再睡满 gap 纯属白等（成功流量≈0，无风控预算可保）。
 CHANNEL_GAP_SECONDS = (90, 300)
 
+# 间歇自动上传（2026-12-15）：间歇反正要停，塞一轮增量上传（tools/uploader）
+# 消化刚下载的图，上传耗时抵扣间歇。上传只碰腾讯云端点、不碰 Telegram，防封号
+# 节拍不变（频道间隔=频道实耗+上传+补睡 ≥ gap）。监视目录常态几百张（云容量
+# 2000 随月清理滚出），全量 md5 扫描秒级，每间歇跑一轮无压力。
+GAP_UPLOAD_ENABLED = True
+# 挂死保护（秒）：超时强杀继续下载。被杀那轮本地缓存未落盘，已传部分由云端
+# md5 门兜底判重，下轮重传无害。
+GAP_UPLOAD_TIMEOUT = 1800
+
 DOWNLOAD_DIR = r"C:\Users\w\Downloads\tdl"
 INCLUDE_TYPES = {"jpg", "jpeg", "png", "gif", "webp", "bmp"}
 MIN_FILE_SIZE_KB = 20
@@ -89,6 +98,10 @@ MIN_FILE_SIZE_KB = 20
 DOWNLOAD_THREADS = 8
 
 BASE_DIR = Path(__file__).parent
+# 间歇自动上传的脚本与解释器：优先 repo 内 .venv（有 imagehash，pHash 门才生效），
+# 缺了退回当前解释器（与 GUI 的 VENV_PYTHON 解析同思路）
+UPLOADER_SCRIPT = BASE_DIR.parent / "uploader" / "uploader.py"
+UPLOAD_VENV_PYTHON = BASE_DIR.parent.parent / ".venv" / "Scripts" / "python.exe"
 
 # pHash 近重复过滤（2026-11-04）：64 位汉明距离阈值。8 = 抓重压缩/缩放/小水印，
 # 对「同模板改字」的图（聊天截图 meme）偏保守不误杀。误杀可从隔离区回捞。
@@ -509,6 +522,60 @@ def run_cmd(cmd: list[str], desc: str = "", target_dir: Optional[str] = None,
     print(f"\nError: 命令执行失败，已重试 {retries} 次")
     print(f"最后命令: {' '.join(cmd)}")
     return False, stuck_terminated
+
+
+def run_uploader_in_gap() -> float:
+    """间歇期跑一轮增量上传（tools/uploader：扫描监视目录，md5/pHash/文案门全走）。
+
+    返回耗时秒数（含启动失败/跳过），供调用方从间歇里抵扣。fail-open：任何
+    失败只打日志不影响下载主流程；被强杀那轮本地缓存未落盘，已传部分由云端
+    md5 门兜底判重。stdin 接 DEVNULL：uploader 错误路径的 input() 在无终端
+    场景会等输入卡死，不能给它接管道。
+    """
+    if not GAP_UPLOAD_ENABLED or not UPLOADER_SCRIPT.exists():
+        return 0.0
+    python = str(UPLOAD_VENV_PYTHON) if UPLOAD_VENV_PYTHON.exists() else sys.executable
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    print(f"\n[间歇上传] 跑一轮增量上传（挂死保护 {GAP_UPLOAD_TIMEOUT // 60} 分钟）...")
+    started = time.time()
+    try:
+        proc = subprocess.Popen(
+            [python, str(UPLOADER_SCRIPT)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env=env,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except OSError as e:
+        print(f"[间歇上传] 启动失败：{e}（不影响下载）")
+        return 0.0
+    timed_out = False
+    try:
+        out, _ = proc.communicate(timeout=GAP_UPLOAD_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        out, _ = proc.communicate()
+    elapsed = time.time() - started
+    lines = (out or b"").decode("utf-8", errors="replace").splitlines()
+    done = next((ln.strip() for ln in lines if "自动上传完成" in ln), None)
+    gate = next((ln.strip() for ln in lines if ln.strip().startswith("[去重门]")), None)
+    lock = next((ln.strip() for ln in lines if "[上传锁]" in ln), None)
+    if timed_out:
+        print(f"[间歇上传] 超时 {GAP_UPLOAD_TIMEOUT}s 强杀（已跑 {elapsed:.0f}s），下次间歇续传")
+        for ln in lines[-10:]:
+            print(f"  {ln.strip()}")
+    elif done:
+        print(f"[间歇上传] {done}（耗时 {elapsed:.0f}s）")
+        if gate:
+            print(f"[间歇上传] {gate}")
+    elif lock:
+        print(f"[间歇上传] 跳过：{lock}")
+    else:
+        print(f"[间歇上传] 异常退出 rc={proc.returncode}（耗时 {elapsed:.0f}s，不影响下载），末尾输出：")
+        for ln in lines[-10:]:
+            print(f"  {ln.strip()}")
+    return elapsed
 
 
 def export_channel(channel: str, limit: int, output_file: str, progress_cache: dict) -> bool:
@@ -1661,11 +1728,15 @@ def main() -> None:
             gap = random.randint(*CHANNEL_GAP_SECONDS)
             elapsed = int(time.time() - (prev_channel_started or time.time()))
             remaining = max(0, gap - elapsed)
+            # 间歇不白停（2026-12-15）：塞一轮增量上传消化刚下载的图，上传耗时
+            # 抵扣间歇；上传只碰腾讯云不碰 Telegram，防封号节拍不变
+            upload_elapsed = int(run_uploader_in_gap())
+            remaining = max(0, remaining - upload_elapsed)
             if remaining:
-                print(f"\n[节奏] 频道间歇 {remaining}s（打散机器节拍；上一频道实耗 {elapsed}s，只补差额）...")
+                print(f"\n[节奏] 频道间歇补睡 {remaining}s（目标 {gap}s；频道实耗 {elapsed}s，上传占 {upload_elapsed}s）...")
                 time.sleep(remaining)
             else:
-                print(f"\n[节奏] 上一频道实耗 {elapsed}s 已超间歇目标 {gap}s，不再补睡")
+                print(f"\n[节奏] 间歇已吃满不补睡（目标 {gap}s；频道实耗 {elapsed}s，上传占 {upload_elapsed}s）")
         prev_channel_started = time.time()
         limit = CHANNELS[channel]
         print(f"\n\n处理频道: {channel} (限制 {limit} 条)")
@@ -1715,6 +1786,9 @@ def main() -> None:
 
         if os.path.exists(export_file):
             os.remove(export_file)
+
+    # 收尾上传：最后一个频道的图没有下一间歇可蹭，补一轮保证全部入云
+    run_uploader_in_gap()
 
     # 停更体检：复用本轮导出记录的图片时间戳，死群打 [频道停更] WARN（零额外 tdl 流量）
     liveness_report(progress_cache)

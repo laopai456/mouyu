@@ -2,6 +2,15 @@
 
 > 工作日志，最新在前。任务完成或归档时在顶部追加一条。新对话先读这里续接。
 
+## 2026-12-15 下载器间歇自动上传：间歇塞增量上传抵扣等待 + uploader 单实例锁
+
+- **需求**（用户）：频道间歇要停 90~300s，干脆间歇时跑自动上传，节约总时长。
+- **改动**：
+  - tdl_downloader_v2.py：① `GAP_UPLOAD_ENABLED/TIMEOUT(1800s)` 常量；② `run_uploader_in_gap()`——子进程跑 tools/uploader（优先 repo .venv 解释器，有 imagehash 才有 pHash 门；PYTHONIOENCODING=utf-8 防 GBK 控制台炸 `✓` 字符——裸控制台跑 uploader 会 UnicodeEncodeError 是存量问题，GUI/间歇路径都不踩；stdin=DEVNULL 防错误路径 input() 等输入卡死；超时强杀 fail-open，被杀轮本地缓存未落盘由云端 md5 门兜底判重）；③ 间歇分支改「上传抵扣间歇、剩余补睡」；④ 循环后补收尾上传（最后频道的图没有下个间歇可蹭）。
+  - uploader.py：单实例锁 `cache/uploader.lock`（O_EXCL 原子建锁 + PID STILL_ACTIVE 存活检查 + 崩溃残留接管，同 downloader.lock 语义）——GUI 手动上传与间歇自动上传并发不再互踩本地缓存（各自 save 后写覆盖丢条目）。
+- **成本核算**：监视目录常态 327 张/0.06GB（云容量 2000 随月清理滚出），全量 md5 重扫秒级，每间歇跑一轮无压力；上传只碰腾讯云端点不碰 Telegram，防封号节拍不变（间隔=频道实耗+上传+补睡 ≥ gap）。
+- **验证**：py_compile 两文件过；锁占用冒烟过（真活 PID 持锁→判忙 exit 0；注：假锁用 PID 4 当靶子不可靠——System 受保护 OpenProcess 拿不到句柄被判死走接管，锁测试要用真活进程）；全量真跑 exit 0——**消化积压 297 新增**（近几轮下载一直没手动传）+ md5 重复 38 + pHash 门拦 20 + 文案门拦 17 + 失败 1，锁正常释放。实测 ~1s/张，297 张 ≈6 分钟在 1800s 保护内；稳态每间歇只传上一频道几十张，约 1 分钟。
+
 ## 2026-12-14 tdl 下载器频道间歇改「只补差额」——失败长耗时不再白等
 
 - **起因**（用户看跑批日志质疑设计）：woshadiao 下载失败（retry limit=节点抖动，非卡死，进度未推进重跑无损）后，脚本仍照睡满「[节奏] 频道间歇 98s」。分析：失败路径 tdl 内部 initConnection 5 连击×60s 重连+整命令重试 1 次本身已耗数分钟墙钟，频道实际间隔早已超 90~300s 目标；且失败≈零成功流量到达 Telegram，没有风控预算可保，睡满=纯白等。极端场景（代理全断）下一频道 export 即被 `login_diag="failed"` abort 整轮，熔断存在但晚一个迭代，多付一个满额 gap。
